@@ -64,7 +64,14 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="hermes-startup-check-") as directory:
         home = Path(directory)
-        (home / "config.yaml").write_text("dashboard:\n  public_url: https://hermes-check.invalid\n")
+        (home / "config.yaml").write_text(
+            "dashboard:\n"
+            "  public_url: https://hermes-check.invalid\n"
+            # Isolate the password provider even when the upstream runtime can
+            # also register the fixture token as a separate provider.
+            "  session_token_auth:\n"
+            "    enabled: false\n"
+        )
         environment = {
             "PATH": os.environ.get("PATH", ""),
             "HERMES_HOME": directory,
