@@ -108,7 +108,9 @@ def stop_idle(repository, pidfd):
 
 
 def wait_online(repository, image_id):
-    for _ in range(40):
+    # GitHub can retain a stopped listener's broker session beyond two minutes.
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
         try:
             current = container(repository)
             connected = "Listening for Jobs" in run("docker", "logs", f"github-actions-{repository}")

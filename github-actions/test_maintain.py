@@ -68,6 +68,17 @@ class MaintenanceTests(unittest.TestCase):
     def test_failed_update_check_resumes_listener(self):
         self.frozen_process({"busy": False, "status": "online"}, raises=True)
 
+    def test_wait_online_survives_a_stale_broker_session(self):
+        online = {"status": "online"}
+        current = {"Image": "new", "State": {"Running": True}}
+        with patch.object(maintain, "container", return_value=current), \
+                patch.object(maintain, "run", side_effect=[""] * 45 + ["Listening for Jobs"]), \
+                patch.object(maintain, "registered", return_value=online), \
+                patch.object(maintain.time, "monotonic", side_effect=range(0, 150, 3)), \
+                patch.object(maintain.time, "sleep") as sleep:
+            maintain.wait_online("test", "new")
+        self.assertEqual(sleep.call_count, 45)
+
     def test_failed_replacement_restores_old_image_and_registration(self):
         @maintain.contextlib.contextmanager
         def idle(*args, **kwargs):
