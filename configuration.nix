@@ -208,7 +208,13 @@ in
   ];
 
   # SSH
-  services.openssh.enable = true;
+  services.openssh = {
+    enable = true;
+    settings = {
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+    };
+  };
 
   # Cockpit - Web-based server management
   services.cockpit = {
