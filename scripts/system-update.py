@@ -287,6 +287,10 @@ def recover_services(run, *, maintenance_lock=Path("/run/lock/hermes-mcp-update.
             if state in ("inactive", "failed"):
                 try:
                     run(["systemctl", "start", unit])
+                    if unit == "hermes-webui.service":
+                        curl(run, "http://127.0.0.1:8787/health", "--noproxy", "*",
+                             "--retry-connrefused", "--retry", "90", "--retry-delay", "2",
+                             "--retry-max-time", "180")
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                     print(f"Could not start {unit}: {error}")
         health_check(run)
@@ -294,7 +298,10 @@ def recover_services(run, *, maintenance_lock=Path("/run/lock/hermes-mcp-update.
         return True
 
 
-def wait_healthy(run, expected_hermes=None, *, check_hermes=True, attempts=18, sleep=time.sleep):
+def wait_healthy(run, expected_hermes=None, *, check_hermes=True, attempts=67, sleep=time.sleep):
+    # Allow five minutes for a cold gateway and WebUI, then 30 seconds of
+    # stable samples. Limit elapsed time too, since curl performs retries.
+    deadline = time.monotonic() + (330 if check_hermes else 85)
     previous = None
     stable_samples = 0
     for attempt in range(attempts):
@@ -320,8 +327,10 @@ def wait_healthy(run, expected_hermes=None, *, check_hermes=True, attempts=18, s
         except (RuntimeError, ValueError):
             previous = None
             stable_samples = 0
-            if attempt == attempts - 1:
+            if attempt == attempts - 1 or time.monotonic() >= deadline:
                 raise
+        if time.monotonic() >= deadline:
+            break
         if attempt < attempts - 1:
             sleep(5)
     raise RuntimeError("Hermes gateway did not remain stable for 30 seconds")

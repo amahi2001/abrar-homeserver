@@ -761,6 +761,18 @@ class RecoveryTests(unittest.TestCase):
                              for name in ("sonarr", "radarr", "github-actions", "dev-")))
         self.health.assert_called_once()
 
+    def test_recovery_waits_for_webui_only_after_starting_it(self):
+        self.states["hermes-webui.service"] = "inactive"
+        self.recover()
+        probes = [args for args in self.calls if args[0] == "curl"]
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0][-1], "http://127.0.0.1:8787/health")
+        self.assertIn("--retry-connrefused", probes[0])
+        self.states["hermes-webui.service"] = "active"
+        self.calls.clear()
+        self.recover()
+        self.assertFalse(any(args[0] == "curl" for args in self.calls))
+
     def test_recovers_cron_timer_only_when_failed_or_inactive(self):
         for state in ("failed", "inactive", "active", "activating", "reloading", "deactivating", "unknown"):
             with self.subTest(state=state):
@@ -906,6 +918,19 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(all(call.args == (run, "0.22.2") for call in health.call_args_list))
         self.assertEqual(sleep.call_count, 6)
         self.assertTrue(all(call.args == (5,) for call in sleep.call_args_list))
+
+    def test_cold_webui_can_take_150_seconds_before_seven_healthy_samples(self):
+        run = Mock(return_value="MainPID=123\nNRestarts=0\n")
+        samples = [RuntimeError("WebUI starting")] * 30 + [None] * 7
+        with patch.object(update, "health_check", side_effect=samples) as health:
+            update.wait_healthy(run, sleep=Mock())
+        self.assertEqual(health.call_count, 37)
+
+    def test_long_probes_do_not_multiply_the_recovery_deadline(self):
+        with patch.object(update, "health_check", side_effect=RuntimeError("still cold")), \
+                patch.object(update.time, "monotonic", side_effect=[0, 335]):
+            with self.assertRaisesRegex(RuntimeError, "still cold"):
+                update.wait_healthy(Mock(), sleep=Mock())
 
     def test_wait_healthy_restarts_stability_window_on_pid_or_restart_change(self):
         original = "MainPID=123\nNRestarts=0\n"

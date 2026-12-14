@@ -89,7 +89,15 @@ class Rpc:
 
 
 def server_idle(rpc):
-    threads = rpc.call("thread/loaded/list")["data"]
+    page = rpc.call("thread/loaded/list")
+    threads = list(page["data"])
+    seen = set()
+    while cursor := page.get("nextCursor"):
+        if cursor in seen:
+            return False
+        seen.add(cursor)
+        page = rpc.call("thread/loaded/list", {"cursor": cursor})
+        threads.extend(page["data"])
     for thread_id in threads:
         thread = rpc.call("thread/read", {
             "threadId": thread_id, "includeTurns": False,

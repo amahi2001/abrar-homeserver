@@ -31,6 +31,9 @@ authentication. The built-in dashboard remains separately available at
 `http://nix-server.tailcb7cdb.ts.net:9119`. `hermes-webui.service` supervises
 the existing WebUI at boot, using the current Hermes runtime and existing
 WebUI credentials and state. `hermes-webui-start` starts that service.
+Systemd supervises the process while it loads. The updater allows up to five
+minutes for cold startup followed by seven healthy samples over 30 seconds.
+This keeps a slow WebUI import from aborting the entire system switch.
 Host-local HTTPS checks use the same vhost, certificate and authentication
 through nginx's loopback listener on port `9443`. Verify WebUI login,
 authenticated session access, and SSE streaming after endpoint changes.
@@ -77,6 +80,9 @@ previously active proxy and verifies both routes, including on failure. The
 system updater records a busy proxy in
 `/var/lib/nixos-updates/waiting-for-headroom`. A 30-minute timer probes again
 before starting a fresh guarded update. Dev runtime maintenance retries hourly.
+The hourly TokenEye binary updater also checks idle clients before building
+and again before replacing the live proxy. An active conversation defers
+the upgrade without interrupting its connection.
 
 Runner and development image builds share the system updater's maintenance
 lock. When busy, their hourly timers retry. The daily Nix store optimizer

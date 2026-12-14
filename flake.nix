@@ -15,7 +15,7 @@
     runtime-nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # Source for the Caveman skills used by managed Hermes.
     caveman = {
-      url = "github:JuliusBrussee/caveman/v4.0.1";
+      url = "github:JuliusBrussee/caveman/v5.1.0";
       flake = false;
     };
   };

@@ -138,6 +138,16 @@ class Updater:
         return command("systemctl", "--user", "is-active", "--quiet", SERVICE,
                        timeout=10, check=False).returncode == 0
 
+    def require_idle(self, box):
+        # Receipt recovery also imports this module in the account-rename VM.
+        from headroom_maintenance import Busy, require_idle
+        try:
+            require_idle(box, command)
+        except Busy:
+            raise Deferred("clients_active") from None
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            raise Deferred("idle_unknown") from None
+
     def restart(self):
         command("systemctl", "--user", "restart", SERVICE, timeout=60)
 
@@ -308,13 +318,14 @@ python3 tests/headless-cli.py "$2/release/token-eye"
         if ancestor:
             raise RuntimeError("ancestry_check_failed")
         self.phase = "verify_box"
-        self.box_ready()
+        box = self.box_ready()
         if not self.service_active():
             raise Deferred("service_inactive")
         self.phase = "verify_routes"
         baseline = self.routes()
         if not self.healthy(baseline, baseline):
             raise Deferred("routing_unhealthy")
+        self.require_idle(box)
         work = self.checkout / "build/main-update"
         work.mkdir(parents=True, exist_ok=True)
         if work.resolve() != work:
@@ -326,6 +337,7 @@ python3 tests/headless-cli.py "$2/release/token-eye"
             self.phase = "revalidate_deployment"
             if self.installed() != previous or self.routes() != baseline or not self.service_active():
                 raise Deferred("deployment_changed")
+            self.require_idle(box)
             return self.deploy(candidate, revision, previous, baseline)
 
     def run(self):

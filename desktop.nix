@@ -12,11 +12,14 @@
   # To restore the desktop locally: sudo systemctl isolate graphical.target
   systemd.defaultUnit = lib.mkForce "multi-user.target";
 
-  # The GTK portal needs a display in the user manager, including D-Bus activation.
-  systemd.user.services.xdg-desktop-portal-gtk = {
+  # Both can be D-Bus activated in a lingering, headless user manager.
+  systemd.user.services = lib.genAttrs [ "xdg-desktop-portal-gtk" "xfce4-notifyd" ] (_: {
     overrideStrategy = "asDropin";
-    unitConfig.ConditionEnvironment = [ "|DISPLAY" "|WAYLAND_DISPLAY" ];
-  };
+    unitConfig.ConditionEnvironment = [
+      "|DISPLAY"
+      "|WAYLAND_DISPLAY"
+    ];
+  });
 
   # XFCE desktop
   services.xserver = {

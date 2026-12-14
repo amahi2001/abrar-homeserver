@@ -60,15 +60,12 @@ in
         "${hermesWebuiDir}/.env"
       ];
       UMask = "0077";
+      # A failed ExecStartPost kills a still-loading WebUI and fails the whole
+      # system switch. The updater checks readiness after activation instead.
+      Type = "exec";
       ExecStart = hermesWebui;
-      ExecStartPost = ''
-        ${pkgs.curl}/bin/curl --fail --silent --show-error --noproxy '*' --output /dev/null \
-          --retry 60 --retry-connrefused --retry-delay 2 --retry-max-time 120 --max-time 3 \
-          http://127.0.0.1:8787/health
-      '';
       Restart = "always";
       RestartSec = "5s";
-      TimeoutStartSec = "150s";
       TimeoutStopSec = "120s";
     };
   };

@@ -39,12 +39,17 @@ def probe(updater, command, service):
         return None
     if state != b"active" or updater.pending.exists():
         raise Busy
-    refresh = runpy.run_path(str(Path(__file__).with_name("codex-app-server-refresh.py")))
-    socket = Path.home() / ".codex/app-server-control/app-server-control.sock"
     box = updater.box_ready()
     baseline = updater.routes()
     if not updater.healthy(baseline, baseline):
         raise Busy
+    require_idle(box, command)
+    return baseline
+
+
+def require_idle(box, command):
+    refresh = runpy.run_path(str(Path(__file__).with_name("codex-app-server-refresh.py")))
+    socket = Path.home() / ".codex/app-server-control/app-server-control.sock"
     with closing(refresh["Rpc"](socket)) as rpc:
         for delay in (0, 3):
             time.sleep(delay)
@@ -53,7 +58,6 @@ def probe(updater, command, service):
             tables = command("docker", "exec", box, "cat", "/proc/net/tcp", "/proc/net/tcp6")
             if connected(tables.stdout.decode()):
                 raise Busy
-    return baseline
 
 
 def owner_action(action, baseline=None):
