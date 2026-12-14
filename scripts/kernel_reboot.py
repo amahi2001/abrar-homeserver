@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import signal
 import subprocess
 import sys
 import time
@@ -90,7 +91,7 @@ def check_idle():
     return web_traffic()
 
 
-def check_runners():
+def check_runners(guards=None):
     runner = fleet["runners"]()
     repos = json.loads(os.environ["RUNNER_REPOSITORIES"])
     if not isinstance(repos, list) or not repos:
@@ -99,6 +100,10 @@ def check_runners():
     os.environ["GH_TOKEN"] = credential.read_text().strip()
     try:
         for repo in repos:
+            if guards is not None:
+                if guards.enter_context(runner.idle_listener(repo)) is None:
+                    raise RuntimeError("runner dispatch busy or unknown")
+                continue
             status = runner.registered(repo)
             if status.get("status") != "online" or status.get("busy") is not False:
                 raise RuntimeError("runner offline or busy")
@@ -130,7 +135,9 @@ def attempt(reboot, lock_dir=Path("/run/lock")):
             raise RuntimeError("tailnet unavailable")
         check_runners()
         time.sleep(15)
-        check_runners()
+        # Keep dispatch frozen through the reboot request. The stack releases
+        # every acquired listener if another check defers or shutdown fails.
+        check_runners(stack if reboot else None)
         after = check_idle()
         if any(count - before.get(conn, 0) > 65536 for conn, count in after.items()):
             raise RuntimeError("active web transfer")
@@ -142,6 +149,10 @@ def attempt(reboot, lock_dir=Path("/run/lock")):
 
 
 if __name__ == "__main__":
+    def interrupted(signum, frame):
+        raise RuntimeError("interrupted during preflight")
+
+    signal.signal(signal.SIGTERM, interrupted)
     try:
         attempt(sys.argv[1:] == ["--reboot"])
     except (BlockingIOError, headroom.Busy):

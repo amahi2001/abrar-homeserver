@@ -1,5 +1,6 @@
 """Exercise kernel reboot decisions without reaching the system manager."""
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import tempfile
@@ -70,6 +71,42 @@ class KernelRebootTests(unittest.TestCase):
                     reboot.check_runners()
             runner.processes.return_value = [(1, "Runner.Listener")]
             reboot.check_runners()
+
+    def test_dispatch_stays_frozen_through_request_and_unwinds_on_failure(self):
+        (self.root / "github-token").write_text("fixture")
+        frozen = []
+        runner = Mock()
+        runner.registered.return_value = {"status": "online", "busy": False}
+        runner.processes.return_value = [(1, "Runner.Listener")]
+
+        @contextmanager
+        def freeze(name):
+            frozen.append(name)
+            try:
+                yield None if name == busy else 1
+            finally:
+                frozen.remove(name)
+
+        runner.idle_listener = freeze
+        def command(*args, **kwargs):
+            if args[0] == "tailscale":
+                return '{"BackendState":"Running","Self":{"Online":true}}'
+            if "reboot" in args:
+                self.assertEqual(frozen, ["one", "two"])
+                raise RuntimeError("inhibited")
+
+        self.run.side_effect = command
+        with patch.dict(reboot.os.environ, RUNNER_REPOSITORIES='["one","two"]',
+                        CREDENTIALS_DIRECTORY=str(self.root)), \
+                patch.dict(reboot.fleet, runners=lambda: runner), \
+                patch.object(reboot.time, "sleep"), \
+                patch.object(reboot, "overnight", return_value=True), \
+                patch.object(reboot, "check_target", return_value=True), \
+                patch.object(reboot, "check_idle", return_value={}):
+            for busy, reason in (("two", "dispatch busy"), (None, "inhibited")):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    reboot.attempt(True, self.root)
+                self.assertEqual(frozen, [])
 
     def test_recheck_window_target_and_work_before_reboot(self):
         self.run.return_value = json.dumps({"BackendState": "Running", "Self": {"Online": True}})
