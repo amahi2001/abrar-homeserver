@@ -102,15 +102,22 @@ def pause():
         owner_action("resume", baseline)
 
 
+def retry(state=Path("/var/lib/nixos-updates")):
+    try:
+        owner_action("probe")
+    except Busy as error:
+        print(error)
+        return
+    for marker, unit in (("waiting-for-os", "nixos-os-update.service"),
+                         ("waiting-for-headroom", "nixos-flake-update.service")):
+        if (state / marker).is_file():
+            subprocess.run(["systemctl", "start", "--no-block", unit], check=True)
+
+
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "retry":
-        try:
-            owner_action("probe")
-        except Busy as error:
-            print(error)
-            sys.exit(0)
-        subprocess.run(["systemctl", "start", "--no-block", "nixos-flake-update.service"], check=True)
+        retry()
         sys.exit(0)
     from token_eye_update import SERVICE, Updater, command
 

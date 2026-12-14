@@ -93,9 +93,43 @@ in
     serviceConfig.SuccessExitStatus = [ 75 ];
   };
   systemd.timers.nixos-flake-update = calendar "Sun *-*-* 03:00:00 America/New_York";
+  # A failed application release lookup must not block OS security updates.
+  systemd.services.nixos-os-update = lib.recursiveUpdate (updateJob "os") {
+    description = "Update the pinned NixOS release and its kernel";
+    serviceConfig.SuccessExitStatus = [ 75 ];
+  };
+  systemd.timers.nixos-os-update = calendar "*-*-* 01:05:00 America/New_York";
+  systemd.services.nixos-kernel-reboot = {
+    description = "Reboot into a verified kernel only during an idle maintenance window";
+    unitConfig.ConditionPathExists = "/var/lib/nixos-updates/reboot-required";
+    environment = {
+      HEADROOM_PYTHON = "${codexRefreshPython}/bin/python";
+      RUNNER_REPOSITORIES = builtins.toJSON (import ./github-actions/repositories.nix);
+      RUNNER_MAINTENANCE_MODULE = "${./github-actions/maintain.py}";
+    };
+    path = [ config.system.path ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.python3}/bin/python -P ${./scripts}/kernel_reboot.py --reboot";
+      LoadCredential = "github-token:/var/lib/secrets/github-actions-token";
+      TimeoutStartSec = "4min";
+      UMask = "0077";
+    };
+  };
+  systemd.timers.nixos-kernel-reboot = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 02,03,04:10,40:00 America/New_York";
+      # Never catch up a missed reboot outside the maintenance window.
+      Persistent = false;
+    };
+  };
   systemd.services.nixos-flake-retry = {
-    description = "Retry a deferred Docker update after Headroom clients drain";
-    unitConfig.ConditionPathExists = "/var/lib/nixos-updates/waiting-for-headroom";
+    description = "Retry deferred system updates after Headroom clients drain";
+    unitConfig.ConditionPathExists = [
+      "|/var/lib/nixos-updates/waiting-for-headroom"
+      "|/var/lib/nixos-updates/waiting-for-os"
+    ];
     serviceConfig.Type = "oneshot";
     environment.HEADROOM_PYTHON = "${codexRefreshPython}/bin/python";
     script = ''
