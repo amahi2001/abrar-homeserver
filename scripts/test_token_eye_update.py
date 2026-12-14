@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import headroom_maintenance
 import token_eye_update as update
 
 
@@ -20,6 +21,7 @@ class TokenEyeUpdateTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.updater = update.Updater(self.temporary.name)
+        self.idle = self.enterContext(patch.object(headroom_maintenance, "require_idle"))
         self.updater.checkout.mkdir(parents=True)
         self.updater.binary.parent.mkdir(parents=True)
         self.updater.state.mkdir()
@@ -81,6 +83,19 @@ class TokenEyeUpdateTests(unittest.TestCase):
         self.assertFalse(self.updater.pending.exists())
         self.assertEqual(unrelated.read_text(), "unfinished work")
         self.updater.restart.assert_called_once()
+
+    def test_active_clients_before_or_during_a_build_preserve_live_proxy(self):
+        for checks in ([headroom_maintenance.Busy()], [None, headroom_maintenance.Busy()],
+                       [OSError("unavailable")]):
+            with self.subTest(checks=checks):
+                self.idle.side_effect = checks
+                self.updater.build.reset_mock()
+                with self.assertRaises(update.Deferred):
+                    self.updater.update()
+                self.assertEqual(self.updater.build.call_count, len(checks) - 1)
+                self.assert_unchanged()
+                self.updater.restart.assert_not_called()
+                self.assertFalse(self.updater.pending.exists())
 
     def test_build_or_smoke_failure_keeps_live_binary_and_service_untouched(self):
         self.updater.build.side_effect = RuntimeError("failed fixture")

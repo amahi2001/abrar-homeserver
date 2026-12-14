@@ -1,9 +1,9 @@
-FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG CODEX_VERSION=0.164.0
-ARG CLAUDE_VERSION=2.1.310
-ARG BUN_VERSION=1.4.4
-ARG UV_VERSION=0.13.5
+ARG CODEX_VERSION=0.177.4
+ARG CLAUDE_VERSION=2.1.346
+ARG BUN_VERSION=1.4.5
+ARG UV_VERSION=0.13.15
 ARG SKILLS_VERSION=1.7.4
 ARG APT_REFRESH=bootstrap
 RUN test -n "$APT_REFRESH" && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \

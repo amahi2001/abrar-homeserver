@@ -49,9 +49,9 @@ in
   };
   virtualisation.oci-containers.backend = "docker";
 
-  # 9Router 0.5.123. Pin the published multi-platform manifest on upgrades.
+  # 9Router 0.6.2. Pin the published multi-platform manifest on upgrades.
   virtualisation.oci-containers.containers."9router" = {
-    image = "ghcr.io/decolua/9router@sha256:b5f68a9d0f89a805f574b32ed00103a7f205ae0ddaa4e508ad6440e58a9bd07b";
+    image = "ghcr.io/decolua/9router@sha256:375ee77213cd93806d7cd9cf85eb985868ebb45b8997a82180f0674366a86633";
     autoStart = true;
     ports = [ "127.0.0.1:20128:20128" ];
     volumes = [ "/var/lib/9router:/app/data" ];

@@ -1,7 +1,7 @@
 """Build current dev assets weekly, then refresh only idle running projects."""
 
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 import fcntl
 import json
 import os
@@ -10,7 +10,12 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import headroom_maintenance
+sys.path.pop(0)
 
 
 def log(message):
@@ -215,11 +220,14 @@ def main():
                     continue
                 with Path("/run/lock/host-deployment.lock").open("a") as host_lock:
                     fcntl.flock(host_lock, fcntl.LOCK_EX)
-                    updated = refresh(args.dev, project, container, projects_dir / project, desired)
+                    with headroom_maintenance.pause() if project == "token-eye" else nullcontext():
+                        updated = refresh(args.dev, project, container, projects_dir / project, desired)
                 if updated:
                     state["projects"][project] = updated
                     atomic(state_path, (json.dumps(state) + "\n").encode())
                     log(f"{project}: updated; source, home and volumes retained")
+            except headroom_maintenance.Busy as error:
+                log(f"{error} Retrying next hour.")
             except Exception as error:
                 log(str(error) if isinstance(error, RuntimeError) else type(error).__name__)
                 failed = True

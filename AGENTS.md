@@ -30,15 +30,13 @@ Two **separate** systemd services:
 | `hermes-agent.service` | Gateway for Telegram/CLI conversations | n/a (outbound) |
 | `hermes-dashboard.service` | Web UI for Hermes Desktop app | 9119 (Tailscale only) |
 
-Hermex uses the separate existing WebUI checkout at
-`/var/lib/hermes/hermes-webui`, launched with `ctl.sh` and bound to
-`127.0.0.1:8787`. Nginx serves it at `https://hermes.amahi.dev` on the
-Tailscale addresses only. Preserve its `.env`, password, and WebUI state.
-Do not replace this backend with the built-in dashboard on 9119. No boot
-autostart service has been authorized; use `hermes-webui-start` manually.
-This Nix-managed command invokes the existing `ctl.sh` with the current
-Hermes runtime, localhost binding, and secure proxy-cookie settings without
-installing dependencies or configuring boot startup.
+Hermex uses the existing WebUI checkout at `/var/lib/hermes/hermes-webui`.
+`hermes-webui.service` starts it at boot using the current Hermes runtime and
+binds it to `127.0.0.1:8787`. Nginx serves `https://hermes.amahi.dev` on the
+Tailscale addresses. Its loopback TLS listener on `127.0.0.1:9443` serves the
+same vhost for host-local health checks. Preserve the checkout's `.env`,
+password, and WebUI state. The built-in dashboard on 9119 is a separate
+service. Use `hermes-webui-start` or `systemctl start hermes-webui.service`.
 
 ### Critical: Desktop App ≠ api_server
 
@@ -218,7 +216,7 @@ collection-scoped account and enable its read-only, redacted tools.
 - Main provider base URL: `https://chatgpt.com/backend-api/codex`
 
 ### Packages (in configuration.nix)
-- `bun` 1.4.4 — pinned upstream stable runtime for scripts and MCP servers;
+- `bun` 1.4.5 — pinned upstream stable runtime for scripts and MCP servers.
   includes `bunx` (`bunx --bun <package>` forces the Bun runtime)
 - Deno and the `dx` wrapper have been removed. The vault sync uses Bun and
   standard Node APIs; its fake-CLI regression tests run in `nix flake check`.

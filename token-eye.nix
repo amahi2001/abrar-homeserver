@@ -7,14 +7,14 @@ let
   updater = pkgs.writeShellApplication {
     name = "token-eye-update-server";
     runtimeInputs = [
-      pkgs.python3
+      (pkgs.python3.withPackages (ps: [ ps.websocket-client ]))
       pkgs.git
       pkgs.docker
       pkgs.util-linux
       pkgs.coreutils
     ];
     text = ''
-      exec python3 ${./scripts/token_eye_update.py} "$@"
+      exec python3 ${./scripts}/token_eye_update.py "$@"
     '';
   };
   networkGuard = pkgs.writeShellApplication {

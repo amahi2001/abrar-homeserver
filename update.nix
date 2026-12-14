@@ -1,6 +1,7 @@
 # Build maintenance candidates from the last deployed flake, never an editor's
 # working tree. All deployments run tests, back up service state, and check health.
 {
+  config,
   pkgs,
   lib,
   deployedFlake,
@@ -20,6 +21,7 @@ let
       systemd
       curl
       dnsutils
+      tailscale
       docker
       util-linux
       coreutils
@@ -27,7 +29,8 @@ let
       rsync
     ];
     text = ''
-      exec ${pkgs.python3}/bin/python -P ${./scripts/system-update.py} "$@" --backup-hook ${stateHook}
+      export HEADROOM_PYTHON=${codexRefreshPython}/bin/python
+      exec ${pkgs.python3}/bin/python -P ${./scripts}/system-update.py "$@" --backup-hook ${stateHook}
     '';
   };
   updateJob = task: {
@@ -37,7 +40,7 @@ let
     restartIfChanged = false;
     stopIfChanged = false;
     environment = {
-      NIX_CONFIG = "max-jobs = 2\ncores = 2";
+      NIX_CONFIG = "max-jobs = 1\ncores = 2\nmax-substitution-jobs = 2";
       FLEET_MAINTENANCE_MODULE = "${./scripts/fleet-state.py}";
       RUNNER_MAINTENANCE_MODULE = "${./github-actions/maintain.py}";
       RUNNER_REPOSITORIES = builtins.toJSON (import ./github-actions/repositories.nix);
@@ -50,12 +53,15 @@ let
       TimeoutStopSec = "30min";
       UMask = "0077";
       Nice = 10;
+      MemoryHigh = "10G";
+      MemorySwapMax = "2G";
       # Root can use Nix's local store instead of the daemon, so bound this
       # transaction as well as nix-daemon's builders.
       IOWeight = 10;
       IOSchedulingClass = "idle";
-      IOReadIOPSMax = "/nix/store 500";
-      IOWriteIOPSMax = "/nix/store 500";
+      IOReadIOPSMax = "/nix/store 1500";
+      # A separate write IOPS cap stalled shared ext4 writeback for minutes.
+      IOWriteBandwidthMax = "/nix/store 8M";
     };
   };
   calendar = value: {
@@ -78,14 +84,31 @@ in
   systemd.services.nix-daemon.serviceConfig = {
     IOWeight = 10;
     IOSchedulingClass = lib.mkForce "idle";
-    IOReadIOPSMax = "/nix/store 500";
-    IOWriteIOPSMax = "/nix/store 500";
+    IOReadIOPSMax = "/nix/store 1500";
+    IOWriteBandwidthMax = "/nix/store 8M";
   };
 
-  systemd.services.nixos-flake-update = (updateJob "all") // {
+  systemd.services.nixos-flake-update = lib.recursiveUpdate (updateJob "all") {
     description = "Build, test, deploy, and verify the latest stable system inputs";
+    serviceConfig.SuccessExitStatus = [ 75 ];
   };
   systemd.timers.nixos-flake-update = calendar "Sun *-*-* 03:00:00 America/New_York";
+  systemd.services.nixos-flake-retry = {
+    description = "Retry a deferred Docker update after Headroom clients drain";
+    unitConfig.ConditionPathExists = "/var/lib/nixos-updates/waiting-for-headroom";
+    serviceConfig.Type = "oneshot";
+    environment.HEADROOM_PYTHON = "${codexRefreshPython}/bin/python";
+    script = ''
+      ${pkgs.python3}/bin/python -P ${./scripts}/headroom_maintenance.py retry
+    '';
+  };
+  systemd.timers.nixos-flake-retry = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "15min";
+      OnCalendar = "*:00/30";
+    };
+  };
   systemd.services.codex-cli-update = (updateJob "codex") // {
     description = "Build, test, deploy, and verify the latest Codex CLI";
   };
@@ -197,4 +220,9 @@ in
     options = "--delete-older-than 7d";
   };
   nix.optimise.automatic = true;
+  # The full-store scan can compete with an overnight build for several GiB.
+  systemd.services.nix-optimise.serviceConfig = {
+    ExecStart = lib.mkForce "${pkgs.util-linux}/bin/flock -n -F -E 75 /run/lock/nixos-flake-update.lock ${config.nix.package}/bin/nix-store --optimise";
+    SuccessExitStatus = [ 75 ];
+  };
 }

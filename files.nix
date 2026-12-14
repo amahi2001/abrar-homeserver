@@ -245,6 +245,8 @@ in
         VPN_SERVICE_PROVIDER = "custom";
         VPN_TYPE = "openvpn";
         OPENVPN_CUSTOM_CONFIG = "/gluetun/vpn-unlimited.ovpn";
+        # The provider pushes stub framing. OpenVPN 2.7 rejects it with DCO.
+        OPENVPN_FLAGS = "--disable-dco";
         TZ = "America/New_York";
       };
       volumes = [
@@ -542,6 +544,8 @@ in
         "username map" = "/etc/samba/username.map";
         "map to guest" = "Never";
         "disable netbios" = "no";
+        # Keep name service, but leave browse elections to the existing LAN master.
+        "local master" = "no";
       };
       Media = {
         path = "/srv/data/media/library";

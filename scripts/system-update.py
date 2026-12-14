@@ -15,8 +15,14 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
+
+# account_rename also loads this file directly from an immutable deployment.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import headroom_maintenance
+sys.path.pop(0)
 
 
 SERVICES = (
@@ -24,13 +30,16 @@ SERVICES = (
     "docker-gluetun", "docker-transmission-vpn", "vaultwarden", "jellyfin",
     "prowlarr", "flaresolverr", "postgresql", "phpfpm-nextcloud",
     "redis-nextcloud", "samba-smbd", "samba-nmbd", "samba-wsdd",
-    "hermes-agent", "hermes-dashboard",
 )
-CRITICAL_UNITS = tuple(name + ".service" for name in SERVICES) + ("nextcloud-cron.timer",)
+CORE_UNITS = tuple(name + ".service" for name in SERVICES) + ("nextcloud-cron.timer",)
+HERMES_UNITS = ("hermes-agent.service", "hermes-dashboard.service", "hermes-webui.service")
+CRITICAL_UNITS = CORE_UNITS + HERMES_UNITS
 HOST = "cloud.amahi.dev"
+HERMES_HOST = "hermes.amahi.dev"
+TAILNET_IP = "100.91.234.17"
 CONFIG = "nixosConfigurations.buildfleet-server.config"
-APPLICATION_UNITS = tuple(name + ".service" for name in (
-    "hermes-agent", "hermes-dashboard", "vaultwarden", "jellyfin", "prowlarr",
+APPLICATION_UNITS = HERMES_UNITS + tuple(name + ".service" for name in (
+    "vaultwarden", "jellyfin", "prowlarr",
     "sonarr", "radarr", "postgresql", "redis-nextcloud", "phpfpm-nextcloud",
     "nextcloud-setup", "nextcloud-update-db",
 ))
@@ -175,12 +184,17 @@ def curl(run, url, *options):
 
 
 def hermes_status(run):
-    return json.loads(curl(run, "http://127.0.0.1:9119/api/status"))
+    # The dashboard can still be starting when an activation fails. Allow a
+    # bounded connection retry. A busy or unknown response must still block.
+    return json.loads(curl(run, "http://127.0.0.1:9119/api/status",
+                           "--retry", "12", "--retry-connrefused", "--retry-delay", "3",
+                           "--retry-max-time", "40"))
 
 
-def health_check(run, expected_hermes=None, legacy_host_file=Path("/etc/buildfleet/transmission-legacy-host")):
+def health_check(run, expected_hermes=None,
+                 legacy_host_file=Path("/etc/buildfleet/transmission-legacy-host"), *, check_hermes=True):
     # On-demand Sonarr/Radarr and external Internet access are not required.
-    for unit in CRITICAL_UNITS:
+    for unit in CRITICAL_UNITS if check_hermes else CORE_UNITS:
         run(["systemctl", "is-active", "--quiet", unit])
     curl(run, "http://127.0.0.1:8080/")
     dns = run(["dig", "+time=5", "+tries=1", "@127.0.0.1", "localhost", "A"])
@@ -203,6 +217,13 @@ def health_check(run, expected_hermes=None, legacy_host_file=Path("/etc/buildfle
     curl(run, "http://127.0.0.1:8222/alive")
     if curl(run, "http://127.0.0.1:8096/health").strip() != "Healthy":
         raise RuntimeError("Jellyfin health check failed")
+    if check_hermes:
+        check_hermes_gateway(run, expected_hermes)
+        check_hermes_https(run, "--connect-to", f"{HERMES_HOST}:443:127.0.0.1:9443")
+        check_tailnet_https(run, legacy_host_file)
+
+
+def check_hermes_gateway(run, expected_hermes):
     status = hermes_status(run)
     if status.get("gateway_running") is not True or status.get("overall") not in (None, "ok"):
         raise RuntimeError("Hermes gateway is not healthy")
@@ -211,34 +232,47 @@ def health_check(run, expected_hermes=None, legacy_host_file=Path("/etc/buildfle
         raise RuntimeError("Hermes gateway is not ready to serve")
     if expected_hermes is not None and status.get("version") != expected_hermes:
         raise RuntimeError(f"Hermes reports {status.get('version')}; expected {expected_hermes}")
-    endpoint_health = json.loads(curl(
-        run, "https://hermes.amahi.dev/health?deep=1", "--noproxy", "*",
-        "--resolve", "hermes.amahi.dev:443:100.91.234.17"))
+
+
+def check_hermes_https(run, *routing):
+    endpoint = f"https://{HERMES_HOST}"
+    endpoint_health = json.loads(curl(run, f"{endpoint}/health?deep=1", "--noproxy", "*", *routing))
     if endpoint_health.get("status") != "ok":
         raise RuntimeError("Hermes WebUI HTTPS endpoint is not healthy")
-    endpoint_auth = json.loads(curl(
-        run, "https://hermes.amahi.dev/api/auth/status", "--noproxy", "*",
-        "--resolve", "hermes.amahi.dev:443:100.91.234.17"))
+    endpoint_auth = json.loads(curl(run, f"{endpoint}/api/auth/status", "--noproxy", "*", *routing))
     if (endpoint_auth.get("auth_enabled") is not True
             or endpoint_auth.get("password_auth_enabled") is not True
             or endpoint_auth.get("logged_in") is not False):
         raise RuntimeError("Hermes WebUI HTTPS endpoint does not require password login")
-    for name, host, path in (
-        ("Hermes WebUI", "hermes.amahi.dev", "/api/sessions"),
-        ("Transmission", "nix-server.tailcb7cdb.ts.net", "/transmission/rpc"),
-        *([("Legacy Transmission", legacy_host_file.read_text().strip(), "/transmission/rpc")]
-          if legacy_host_file.exists() else []),
-    ):
-        code = run([
-            "curl", "--silent", "--show-error", "--max-time", "10", "--noproxy", "*",
-            *(["--resolve", f"{host}:443:100.91.234.17"] if name != "Transmission" else []),
-            "--output", "/dev/null", "--write-out", "%{http_code}", f"https://{host}{path}",
-        ]).strip()
-        if code != "401":
-            raise RuntimeError(f"{name} HTTPS endpoint did not require login: HTTP {code}")
+    require_https_login(run, "Hermes WebUI", f"{endpoint}/api/sessions", *routing)
 
 
-def recover_services(run, *, maintenance_lock=Path("/run/lock/nixos-flake-update.lock"),
+def require_https_login(run, name, endpoint, *routing):
+    code = run([
+        "curl", "--silent", "--show-error", "--max-time", "10", "--noproxy", "*",
+        *routing, "--output", "/dev/null", "--write-out", "%{http_code}", endpoint,
+    ]).strip()
+    if code != "401":
+        raise RuntimeError(f"{name} HTTPS endpoint did not require login: HTTP {code}")
+
+
+def check_tailnet_https(run, legacy_host_file):
+    status = json.loads(run(["tailscale", "status", "--json"]))
+    backend = status.get("BackendState")
+    if backend in ("NeedsLogin", "NeedsMachineAuth"):
+        print(f"Tailnet HTTPS checks deferred while Tailscale reports {backend}")
+        return
+    if backend != "Running" or TAILNET_IP not in (status.get("TailscaleIPs") or []):
+        raise RuntimeError("Tailscale does not have its configured service address")
+    check_hermes_https(run, "--resolve", f"{HERMES_HOST}:443:{TAILNET_IP}")
+    require_https_login(run, "Transmission", "https://nix-server.tailcb7cdb.ts.net/transmission/rpc")
+    if legacy_host_file.exists():
+        host = legacy_host_file.read_text().strip()
+        require_https_login(run, "Legacy Transmission", f"https://{host}/transmission/rpc",
+                            "--resolve", f"{host}:443:{TAILNET_IP}")
+
+
+def recover_services(run, *, maintenance_lock=Path("/run/lock/hermes-mcp-update.lock"),
                      deployment_lock=Path("/run/lock/host-deployment.lock")):
     with ExitStack() as locks:
         for path in (maintenance_lock, deployment_lock):
@@ -253,6 +287,10 @@ def recover_services(run, *, maintenance_lock=Path("/run/lock/nixos-flake-update
             if state in ("inactive", "failed"):
                 try:
                     run(["systemctl", "start", unit])
+                    if unit == "hermes-webui.service":
+                        curl(run, "http://127.0.0.1:8787/health", "--noproxy", "*",
+                             "--retry-connrefused", "--retry", "90", "--retry-delay", "2",
+                             "--retry-max-time", "180")
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                     print(f"Could not start {unit}: {error}")
         health_check(run)
@@ -260,12 +298,17 @@ def recover_services(run, *, maintenance_lock=Path("/run/lock/nixos-flake-update
         return True
 
 
-def wait_healthy(run, expected_hermes=None, *, attempts=18, sleep=time.sleep):
+def wait_healthy(run, expected_hermes=None, *, check_hermes=True, attempts=67, sleep=time.sleep):
+    # Allow five minutes for a cold gateway and WebUI, then 30 seconds of
+    # stable samples. Limit elapsed time too, since curl performs retries.
+    deadline = time.monotonic() + (330 if check_hermes else 85)
     previous = None
     stable_samples = 0
     for attempt in range(attempts):
         try:
-            health_check(run, expected_hermes)
+            health_check(run, expected_hermes, check_hermes=check_hermes)
+            if not check_hermes:
+                return
             properties = dict(line.split("=", 1) for line in run([
                 "systemctl", "show", "--property=MainPID", "--property=NRestarts",
                 "hermes-agent.service",
@@ -284,8 +327,10 @@ def wait_healthy(run, expected_hermes=None, *, attempts=18, sleep=time.sleep):
         except (RuntimeError, ValueError):
             previous = None
             stable_samples = 0
-            if attempt == attempts - 1:
+            if attempt == attempts - 1 or time.monotonic() >= deadline:
                 raise
+        if time.monotonic() >= deadline:
+            break
         if attempt < attempts - 1:
             sleep(5)
     raise RuntimeError("Hermes gateway did not remain stable for 30 seconds")
@@ -473,6 +518,7 @@ def sync_pins(candidate, source, canonical, log):
 def update(task, *, source=Path("/etc/nixos-deployed"),
            state_dir=Path("/var/lib/nixos-updates"), canonical=Path("/etc/nixos"),
            backup_hook=None, current_system=Path("/run/current-system"),
+           system_profile=Path("/nix/var/nix/profiles/system"),
            deployment_lock=Path("/run/lock/host-deployment.lock"),
            run=None, verify=wait_healthy, fleet_factory=None):
     source = source.resolve(strict=True)
@@ -496,9 +542,22 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
         temporary.write_text(content)
         temporary.replace(state_dir / "latest.json")
 
+    def verify_generation(system):
+        if (current_system.resolve(strict=True) != system
+                or system_profile.resolve(strict=True) != system):
+            raise RuntimeError(f"Running and boot-default systems do not both match {system}")
+        if task == "codex":
+            version = run([str(current_system / "sw/bin/codex"), "--version"]).strip()
+            if not re.fullmatch(r"codex-cli \d+\.\d+\.\d+", version):
+                raise RuntimeError("The deployed Codex CLI could not report a stable version")
+            log(f"Verified deployed {version}")
+
     run = run or (lambda args: command(args, log))
     log(f"Preparing {task} update from {source}; retained state: {directory}")
     try:
+        pending = state_dir / "waiting-for-headroom"
+        if task == "all":
+            pending.unlink(missing_ok=True)
         shutil.copytree(source, candidate, symlinks=True,
                         ignore=shutil.ignore_patterns(".git", "result"))
         for path in (candidate, *candidate.rglob("*")):
@@ -514,9 +573,14 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
         if all((candidate / name).read_bytes() == (source / name).read_bytes()
                for name in ("flake.nix", "flake.lock", "development/Dockerfile")):
             with host_deployment_lock(deployment_lock):
-                expected = expected_hermes(flake, run, current_system.resolve(strict=True))
-                refresh_hermes(run, expected["path"])
-                verify(run, expected["version"])
+                current = current_system.resolve(strict=True)
+                verify_generation(current)
+                if task == "codex":
+                    verify(run, check_hermes=False)
+                else:
+                    expected = expected_hermes(flake, run, current)
+                    refresh_hermes(run, expected["path"])
+                    verify(run, expected["version"])
             save("unchanged")
             mark_reboot_required(state_dir, current_system, log)
             prune_successful(state_dir, directory, log)
@@ -528,13 +592,19 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
         run(["nix", "build", "--no-write-lock-file", "--out-link", str(directory / "system"),
              f"{flake}#{CONFIG}.system.build.toplevel"])
         target = (directory / "system").resolve()
-        expected = expected_hermes(flake, run, target)
         with host_deployment_lock(deployment_lock), ExitStack() as recovery:
             previous = current_system.resolve(strict=True)
-            old_hermes = running_hermes_package(run)
             apps_changed = application_units_changed(previous, target)
-            if apps_changed or old_hermes != expected["path"]:
-                require_hermes_idle(run)
+            check_hermes = task != "codex" or apps_changed or units_changed(
+                previous, target, ("nginx.service", "tailscaled.service"))
+            expected = old_hermes = None
+            if check_hermes:
+                expected = expected_hermes(flake, run, target)
+                old_hermes = running_hermes_package(run)
+                if apps_changed or old_hermes != expected["path"]:
+                    require_hermes_idle(run)
+            else:
+                log("Service recovery monitors unchanged Hermes and tailnet endpoints independently.")
             if apps_changed and not backup_hook:
                 raise RuntimeError("A service-state backup/restore hook is required before deployment")
             backup = directory / "backup"
@@ -546,6 +616,9 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
                 if fleet_factory is None:
                     fleet = fleet_module()
                     fleet_factory = fleet.guard
+                    # Hold the deployment lock across the drain and resume.
+                    # Restore routing after all project locks are released.
+                    recovery.enter_context(headroom_maintenance.pause())
                 guard = fleet_factory(fleet_directory)
             backed_up = deployment_started = rolled_back = False
             rollback_errors = []
@@ -557,7 +630,7 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
                 log(f"Deployment failed; restoring {previous}: {error}")
                 save("rolling-back", error=str(error))
                 try:
-                    if apps_changed or old_hermes != expected["path"]:
+                    if check_hermes and (apps_changed or old_hermes != expected["path"]):
                         state = run(["systemctl", "show", "--property=ActiveState", "--value",
                                      "hermes-agent.service"]).strip()
                         if state not in ("inactive", "failed"):
@@ -571,7 +644,7 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
                 if backed_up:
                     commands.append([str(backup_hook), "restore", str(backup)])
                 commands.extend([
-                    ["nix-env", "--profile", "/nix/var/nix/profiles/system", "--set", str(previous)],
+                    ["nix-env", "--profile", str(system_profile), "--set", str(previous)],
                     [str(previous / "bin/switch-to-configuration"), "switch"],
                 ])
                 if backed_up:
@@ -588,8 +661,12 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
                             # the restore hook's last check for newly accepted work.
                             return
                 try:
-                    refresh_hermes(run, old_hermes)
-                    verify(run)
+                    verify_generation(previous)
+                    if check_hermes:
+                        refresh_hermes(run, old_hermes)
+                        verify(run)
+                    else:
+                        verify(run, check_hermes=False)
                 except BaseException as rollback_error:
                     rollback_errors.append(str(rollback_error))
 
@@ -609,8 +686,12 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
                         run(["nixos-rebuild", "switch", "--flake", flake, "--no-write-lock-file"])
                         if backed_up:
                             run([str(backup_hook), "resume", str(backup)])
-                        refresh_hermes(run, expected["path"])
-                        verify(run, expected["version"])
+                        verify_generation(target)
+                        if check_hermes:
+                            refresh_hermes(run, expected["path"])
+                            verify(run, expected["version"])
+                        else:
+                            verify(run, check_hermes=False)
                     except BaseException as error:
                         if deployment_started:
                             # Keep the fleet stopped until the old Docker is active.
@@ -649,6 +730,12 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
         prune_successful(state_dir, directory, log)
         log("Update deployed and service checks passed")
         return directory
+    except headroom_maintenance.Busy as error:
+        if task == "all":
+            pending.touch()
+        save("deferred", reason=str(error))
+        log(str(error))
+        raise
     except BaseException as error:
         if result["status"] not in ("rolled-back", "rollback-failed"):
             save("failed", error=str(error))
@@ -685,14 +772,16 @@ def main():
                 health_check(run)
                 print("All managed service health checks passed")
             return 0
-        with Path("/run/lock/nixos-flake-update.lock").open("w") as lock:
+        with Path("/run/lock/nixos-flake-update.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print("Another system update is running; retrying on the next timer")
-                return 0
+                print("Waiting for prior system maintenance to release its lock", flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
             update(args.task, source=args.source, state_dir=args.state_dir, backup_hook=args.backup_hook)
         return 0
+    except headroom_maintenance.Busy:
+        return 75 if args.task == "all" else 1
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"System maintenance failed: {error}", flush=True)
         return 1

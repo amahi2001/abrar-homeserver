@@ -71,6 +71,19 @@ class RefreshTests(unittest.TestCase):
         self.run_refresh()
         self.connect.assert_not_called()
 
+    def test_active_chat_on_later_page_blocks_restart(self):
+        self.rpc.call.side_effect = [
+            {"data": [], "nextCursor": "next"},
+            {"data": ["busy"]},
+            {"thread": {"status": {"type": "active"}}},
+        ]
+        self.assertFalse(refresh.server_idle(self.rpc))
+        self.assertEqual(self.rpc.call.call_args_list[1].args, ("thread/loaded/list", {"cursor": "next"}))
+
+    def test_repeated_cursor_never_counts_as_idle(self):
+        self.rpc.call.side_effect = [{"data": [], "nextCursor": "same"}] * 2
+        self.assertFalse(refresh.server_idle(self.rpc))
+
     def test_active_chat_defers_stale_server(self):
         self.rpc.call.side_effect = rpc_for("active").call.side_effect
         self.run_refresh()

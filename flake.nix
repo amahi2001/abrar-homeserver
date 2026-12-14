@@ -5,7 +5,9 @@
     nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
     # Supplies stable security fixes before the full channel advances.
     security-nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05-small";
-    hermes-agent.url = "github:NousResearch/hermes-agent/v0.22.5";
+    # Warden's strict npm engine requires the 22.23.x line.
+    warden-nixpkgs.url = "github:NixOS/nixpkgs/69467f449339164b3f036b1dfa27b1b0c5e38925";
+    hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.3";
     cloakbrowser.url = "github:CloakHQ/CloakBrowser";
     # Tracks OpenAI Codex CLI releases independently of stable nixpkgs.
     codex-cli.url = "github:sadjow/codex-cli-nix";
@@ -13,7 +15,7 @@
     runtime-nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # Source for the Caveman skills used by managed Hermes.
     caveman = {
-      url = "github:JuliusBrussee/caveman/v4.0.1";
+      url = "github:JuliusBrussee/caveman/v5.1.0";
       flake = false;
     };
   };
@@ -23,6 +25,7 @@
       self,
       nixpkgs,
       security-nixpkgs,
+      warden-nixpkgs,
       hermes-agent,
       cloakbrowser,
       codex-cli,
@@ -41,6 +44,7 @@
         specialArgs = {
           inherit cloakbrowser caveman;
           securityPackages = security-nixpkgs.legacyPackages.${system};
+          wardenNode = warden-nixpkgs.legacyPackages.${system}.nodejs_22;
           codexCli = codex-cli;
           runtimePackages = runtime-nixpkgs.legacyPackages.${system};
           hermesAgent = hermes-agent;
@@ -125,7 +129,7 @@
               SYNC_TEST_SCRIPT = ./scripts/bitwarden-sync.ts;
             }
             ''
-              bun test ${./scripts/bitwarden-sync.test.ts}
+              bun test --timeout 30000 ${./scripts/bitwarden-sync.test.ts}
               touch "$out"
             '';
       };

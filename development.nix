@@ -10,7 +10,10 @@ in
   environment.etc."claude-code/managed-settings.json".text = builtins.toJSON { attribution = false; };
   # The unprivileged dev updater shares the host deployment mutex with root's
   # system/container updaters. Docker group members already administer containers.
-  systemd.tmpfiles.rules = [ "f /run/lock/host-deployment.lock 0660 root docker -" ];
+  systemd.tmpfiles.rules = [
+    "f /run/lock/host-deployment.lock 0660 root docker -"
+    "f /run/lock/nixos-flake-update.lock 0660 root docker -"
+  ];
   # This project-owned proxy uses dev shell and retries while its box is being
   # rebuilt. Maintenance must not exhaust its retry budget before the box returns.
   systemd.user.units."token-eye-headroom.service" = {
@@ -38,11 +41,16 @@ in
       pkgs.util-linux
     ];
     environment.HOME = "/home/amahi";
+    environment.HEADROOM_PYTHON = "${
+      pkgs.python3.withPackages (ps: [ ps.websocket-client ])
+    }/bin/python";
     serviceConfig = {
       Type = "oneshot";
       User = "amahi";
       Group = "users";
-      ExecStart = "${pkgs.python3}/bin/python -P ${./scripts/dev_runtime_maintenance.py} --dev ${dev}/bin/dev";
+      # Serialize image builds with the host updater before taking project locks.
+      ExecStart = "${pkgs.util-linux}/bin/flock -n -F -E 75 /run/lock/nixos-flake-update.lock ${pkgs.python3}/bin/python -P ${./scripts}/dev_runtime_maintenance.py --dev ${dev}/bin/dev";
+      SuccessExitStatus = [ 75 ];
       StateDirectory = "dev-runtime-maintenance";
       StateDirectoryMode = "0700";
       TimeoutStartSec = "2h";

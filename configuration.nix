@@ -29,7 +29,9 @@ in
     ./hermes.nix
     ./codex-assistant.nix
     ./tailscale.nix
+    ./tailscale-expiry-alert.nix
     ./update.nix
+    ./host-reliability.nix
     ./mcp-updates.nix
     ./runtime-security.nix
   ];
@@ -147,17 +149,18 @@ in
             candidate
           else
             prev.bitwarden-cli;
-        bun = atLeast prev.bun "1.4.4" (_old: rec {
-          version = "1.4.4";
+        bun = atLeast prev.bun "1.4.5" (_old: rec {
+          version = "1.4.5";
           src = prev.fetchurl {
             url = "https://github.com/oven-sh/bun/releases/download/bun-v${version}/bun-linux-x64.zip";
-            hash = "sha256-v4zL+ysLgBWeD5ptFcVTF63YB3U028YTCj7bUvzLOVw=";
+            hash = "sha256-lFWbO1KJlaSUUvnyQEzsdPLv19BuCgAKjNIUsCw2Zus=";
           };
         });
       }
     )
   ];
   environment.systemPackages = with pkgs; [
+    config.boot.kernelPackages.cpupower
     wget
     unzip
     vim
@@ -190,11 +193,9 @@ in
     bitwarden-cli
   ];
 
-  # CPU frequency scaling
-  powerManagement = {
-    enable = true;
-    cpuFreqGovernor = lib.mkDefault "schedutil";
-  };
+  # schedutil is the kernel's built-in default. Setting cpuFreqGovernor
+  # asks systemd-modules-load to load a nonexistent cpufreq_schedutil module.
+  powerManagement.enable = true;
 
   # nix-ld for running non-Nix binaries
   programs.nix-ld.enable = true;
@@ -222,8 +223,15 @@ in
     port = 9090;
     settings = {
       WebService = {
-        Origins = lib.mkForce (lib.concatStringsSep " " ([ "https://nix-server.tailcb7cdb.ts.net:9090" "https://100.91.234.17:9090" ]
-          ++ lib.optional (legacyTransmissionHost != null) "https://${legacyTransmissionHost}:9090"));
+        Origins = lib.mkForce (
+          lib.concatStringsSep " " (
+            [
+              "https://nix-server.tailcb7cdb.ts.net:9090"
+              "https://100.91.234.17:9090"
+            ]
+            ++ lib.optional (legacyTransmissionHost != null) "https://${legacyTransmissionHost}:9090"
+          )
+        );
       };
     };
   };
