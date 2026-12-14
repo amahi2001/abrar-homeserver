@@ -154,6 +154,41 @@ class UpdateTests(unittest.TestCase):
     def hook_actions(self):
         return [args[1] for args in self.calls if args[0] == self.hook]
 
+    def test_os_updates_only_stable_inputs_through_full_transaction(self):
+        self.failure = lambda args: args[0] == "curl" and "127.0.0.1" not in args[-1]
+        directory = self.perform("os")
+        self.assertIn(["nix", "flake", "update", "nixpkgs", "security-nixpkgs",
+                       "--flake", f"path:{directory / 'candidate'}"], self.calls)
+        self.assertTrue(any(args[:3] == ["nix", "flake", "check"] for args in self.calls))
+        self.assertEqual(self.hook_actions(), ["backup", "resume"])
+        self.assertTrue(self.switched())
+        self.assertEqual(self.health, ["0.22.2"])
+        update.mark_reboot_required.assert_called_once()
+
+    def test_os_deferral_preserves_weekly_retry_and_runs_only_when_idle(self):
+        self.docker_change = True
+        state = self.root / "state"
+        state.mkdir()
+        weekly = state / "waiting-for-headroom"
+        weekly.touch()
+        with patch.object(update, "fleet_module"), \
+                patch.object(update.headroom_maintenance, "owner_action",
+                             side_effect=update.headroom_maintenance.Busy):
+            with self.assertRaises(update.headroom_maintenance.Busy):
+                self.perform("os")
+        self.assertFalse(self.switched())
+        self.assertTrue(weekly.is_file())
+        self.assertTrue((state / "waiting-for-os").is_file())
+        weekly.unlink()
+        with patch.object(update.headroom_maintenance, "owner_action",
+                          side_effect=[update.headroom_maintenance.Busy(), None]), \
+                patch.object(update.headroom_maintenance.subprocess, "run") as run:
+            update.headroom_maintenance.retry(state)
+            run.assert_not_called()
+            update.headroom_maintenance.retry(state)
+            run.assert_called_once_with(["systemctl", "start", "--no-block", "nixos-os-update.service"],
+                                        check=True)
+
     def test_failed_build_never_backs_up_or_switches(self):
         self.failure = lambda args: args[:2] == ["nix", "build"]
         with self.assertRaisesRegex(RuntimeError, "injected"):
