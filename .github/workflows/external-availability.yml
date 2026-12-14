@@ -1,0 +1,37 @@
+name: BuildFleet external availability
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: external-availability
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public HTTPS and Nextcloud readiness
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --connect-timeout 4 --max-time 8 \
+            --retry 2 --retry-all-errors --retry-max-time 25 \
+            https://cloud.amahi.dev/status.php |
+            jq -e '.installed == true and .maintenance == false and .needsDbUpgrade == false' >/dev/null
+
+      - name: Check public SSH handshake
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if ssh-keyscan -T 5 -t ed25519 ssh.amahi.dev >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep "$attempt"
+          done
+          echo 'Public SSH did not complete a handshake.' >&2
+          exit 1
