@@ -3,7 +3,12 @@ let
   state = "/var/lib/shopping-research-mcp";
   compose = "${pkgs.docker}/bin/docker compose --project-directory ${state}/current -f ${state}/current/compose.yaml";
   backup = pkgs.writeShellScriptBin "shopping-research-mcp-backup" ''
-    export PATH=${pkgs.lib.makeBinPath [ pkgs.docker pkgs.coreutils ]}:$PATH
+    export PATH=${
+      pkgs.lib.makeBinPath [
+        pkgs.docker
+        pkgs.coreutils
+      ]
+    }:$PATH
     exec ${pkgs.python3}/bin/python -I -B ${./backup.py} "$@"
   '';
 in
@@ -22,7 +27,10 @@ in
     unitConfig.StopWhenUnneeded = true;
     environment.SHOPPING_REFRESH_SOCKET = "/tmp/shopping-refresh.sock";
     environment.SHOPPING_BACKEND_PORT = "3348";
-    after = [ "docker.service" "network-online.target" ];
+    after = [
+      "docker.service"
+      "network-online.target"
+    ];
     requires = [ "docker.service" ];
     wants = [ "network-online.target" ];
     serviceConfig = {
@@ -32,17 +40,17 @@ in
       ExecStop = pkgs.writeShellScript "shopping-research-mcp-stop" ''
         set -eu
         # Compose can still be waiting on its stop request after the app exits.
-        if ${pkgs.coreutils}/bin/timeout -k 3s 40s ${compose} stop --timeout 30; then
+        if ${pkgs.coreutils}/bin/timeout -k 5s 60s ${compose} stop --timeout 30; then
           exit 0
         fi
 
         # Accept a lost stop acknowledgement only for a verified clean exit.
-        containers=$(${pkgs.coreutils}/bin/timeout 10s ${compose} ps --all --quiet)
+        containers=$(${pkgs.coreutils}/bin/timeout -k 5s 45s ${compose} ps --all --quiet)
         mapfile -t ids <<< "$containers"
         for id in "''${ids[@]}"; do
           [[ "$id" =~ ^[a-f0-9]{12,64}$ ]] || exit 1
         done
-        states=$(${pkgs.coreutils}/bin/timeout 10s ${pkgs.docker}/bin/docker inspect \
+        states=$(${pkgs.coreutils}/bin/timeout -k 5s 45s ${pkgs.docker}/bin/docker inspect \
           --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "''${ids[@]}")
         while IFS= read -r state; do
           if [[ "$state" != "exited 0 false" ]]; then
@@ -53,7 +61,9 @@ in
         echo "Docker confirmed the app exited cleanly after the stop request."
       '';
       TimeoutStartSec = "2min";
-      TimeoutStopSec = "75s";
+      # Include both verification calls and their kill deadlines. Under disk
+      # pressure Compose lost the acknowledgement even after a clean exit.
+      TimeoutStopSec = "3min";
       UMask = "0077";
     };
   };
@@ -77,14 +87,21 @@ in
     requires = [ "shopping-research-mcp.service" ];
     after = [ "shopping-research-mcp.service" ];
     onFailure = [ "maintenance-alert@%n.service" ];
-    serviceConfig = { Type = "oneshot"; TimeoutStartSec = "3min"; };
+    serviceConfig = {
+      Type = "oneshot";
+      TimeoutStartSec = "3min";
+    };
     script = ''
       exec ${compose} exec -T app bun -e 'const r = await fetch("http://localhost/refresh", { unix: process.env.SHOPPING_REFRESH_SOCKET, method: "POST", signal: AbortSignal.timeout(150000) }); if (r.status !== 204) process.exit(1)'
     '';
   };
   systemd.timers.shopping-research-mcp-refresh = {
     wantedBy = [ "timers.target" ];
-    timerConfig = { OnCalendar = "*:0/15"; Persistent = true; AccuracySec = "10s"; };
+    timerConfig = {
+      OnCalendar = "*:0/15";
+      Persistent = true;
+      AccuracySec = "10s";
+    };
   };
 
   systemd.services.shopping-research-mcp-backup = {
@@ -95,8 +112,10 @@ in
     onFailure = [ "maintenance-alert@%n.service" ];
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = "${backup}/bin/shopping-research-mcp-backup daily";
-      TimeoutStartSec = "20min";
+      # Wait for cold builds without spending the backup worker's time budget.
+      # Pre-upgrade backups are invoked directly inside the deployment.
+      ExecStart = "${pkgs.util-linux}/bin/flock -F -w 28800 /run/lock/nixos-flake-update.lock ${backup}/bin/shopping-research-mcp-backup daily";
+      TimeoutStartSec = "8h 30min";
       UMask = "0077";
     };
   };

@@ -40,7 +40,7 @@ test("discovers nested repositories and linked Git worktrees without indexing th
 
 test("prunes dependency, build and agent caches but keeps source repositories", () => {
   const f = fixture(), source = f.repo("workspace/source");
-  for (const dir of ["node_modules", "target", "dist", ".venv", "vendor", ".cache", ".local", ".bun", ".npm", ".cargo", ".rustup", ".agents", ".claude", ".codex", ".config"]) {
+  for (const dir of ["node_modules", "build", "target", "dist", ".venv", "vendor", ".cache", ".local", ".bun", ".npm", ".cargo", ".rustup", ".agents", ".claude", ".codex", ".config"]) {
     f.repo(`workspace/${dir}/downloaded-repo`);
   }
   expect(repositories([join(f.root, "workspace")])).toEqual([source]);

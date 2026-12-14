@@ -128,7 +128,8 @@ in
     ];
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = "${pkgs.python3}/bin/python -P ${./github-actions/maintain.py} --context ${./github-actions} --image ${image} ${lib.escapeShellArgs repositories}";
+      ExecStart = "${pkgs.util-linux}/bin/flock -n -F -E 75 /run/lock/nixos-flake-update.lock ${pkgs.python3}/bin/python -P ${./github-actions/maintain.py} --context ${./github-actions} --image ${image} ${lib.escapeShellArgs repositories}";
+      SuccessExitStatus = [ 75 ];
       LoadCredential = "github-token:/var/lib/secrets/github-actions-token";
       StateDirectory = "github-actions/maintenance";
       StateDirectoryMode = "0700";

@@ -3,6 +3,14 @@
 { config, pkgs, ... }:
 let
   cockpitEnsure = "${pkgs.cockpit}/libexec/cockpit-certificate-ensure";
+  tailnetCertReady = pkgs.writeShellScript "tailnet-cert-ready" ''
+    set -o pipefail
+    status=$(tailscale status --json | jq -er .BackendState) || exit 255
+    if [[ "$status" != Running ]]; then
+      echo "Tailscale is $status. Keeping the published TLS certificate until enrollment is running."
+      exit 1
+    fi
+  '';
   cockpitPrepare = pkgs.writeShellScript "cockpit-prepare-tailnet" ''
     set -eu
     certs=/var/lib/tailscale-nginx-cert/cockpit-current
@@ -45,7 +53,6 @@ in
     description = "Renew nginx certificate for the canonical Tailscale hostname";
     after = [ "tailscaled.service" ];
     requires = [ "tailscaled.service" ];
-    before = [ "nginx.service" ];
     serviceConfig = {
       Type = "oneshot";
       StateDirectory = "tailscale-nginx-cert";
@@ -53,9 +60,16 @@ in
       Group = "nginx";
       UMask = "0027";
       TimeoutStartSec = "120s";
-      ExecStartPre = "${config.services.tailscale.package}/bin/tailscale wait --timeout=60s";
+      ExecCondition = tailnetCertReady;
     };
-    path = [ config.services.tailscale.package pkgs.openssl pkgs.jq pkgs.coreutils pkgs.diffutils pkgs.systemd ];
+    path = [
+      config.services.tailscale.package
+      pkgs.openssl
+      pkgs.jq
+      pkgs.coreutils
+      pkgs.diffutils
+      pkgs.systemd
+    ];
     script = builtins.readFile ./scripts/renew-tailnet-cert.sh;
   };
   # Pin the resolved pair for each Cockpit start. A generation rollback
@@ -64,17 +78,17 @@ in
     overrideStrategy = "asDropin";
     # The stock pre-start is privileged so it can bootstrap a self-signed
     # certificate. Only the published-pair path uses a private mount.
-    serviceConfig.ExecStartPre = [ "" "+${cockpitPrepare}" ];
+    serviceConfig.ExecStartPre = [
+      ""
+      "+${cockpitPrepare}"
+    ];
   };
   systemd.timers.tailscale-nginx-cert = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
+      OnBootSec = "2min";
       OnCalendar = "daily";
       Persistent = true;
     };
-  };
-  systemd.services.nginx = {
-    wants = [ "tailscale-nginx-cert.service" ];
-    after = [ "tailscale-nginx-cert.service" ];
   };
 }

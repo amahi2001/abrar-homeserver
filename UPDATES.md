@@ -19,18 +19,21 @@ The tracked host setting in `tailnet-legacy-host.nix` enrolls the current server
 The previous Transmission name, `buildfleet-server.tailcb7cdb.ts.net`, only works for clients with an existing DNS mapping. Tailscale can no longer issue a certificate for that name. Migrate those clients within seven days of cutover and remove the compatibility route after checking them. The old certificate expires on January 20, 2027.
 
 Nginx also preserves Transmission at `https://nix-server.tailcb7cdb.ts.net`;
-its certificate is issued and renewed with `tailscale cert`.
+its certificate is issued and renewed with `tailscale cert`. Renewal runs
+independently of nginx startup and keeps the published certificate while
+Tailscale is signed out. After reauthorization, verify the canonical name and
+addresses and run `sudo systemctl start tailscale-nginx-cert.service`.
 
 These endpoints are Nix-managed contracts: maintenance must preserve their URLs
 when replacing backends, and must not retire them because no client is connected.
 Deployment health gates must check the stable HTTPS endpoints and Hermes
 authentication. The built-in dashboard remains separately available at
-`http://nix-server.tailcb7cdb.ts.net:9119`. WebUI is started manually
-with `hermes-webui-start`, which wraps its existing `ctl.sh` with the current
-Hermes runtime and localhost/proxy settings; no boot autostart service is
-configured. After reboot, run that command before expecting WebUI health
-gates to pass. Verify WebUI login, authenticated session access, and SSE
-streaming after endpoint changes.
+`http://nix-server.tailcb7cdb.ts.net:9119`. `hermes-webui.service` supervises
+the existing WebUI at boot, using the current Hermes runtime and existing
+WebUI credentials and state. `hermes-webui-start` starts that service.
+Host-local HTTPS checks use the same vhost, certificate and authentication
+through nginx's loopback listener on port `9443`. Verify WebUI login,
+authenticated session access, and SSE streaming after endpoint changes.
 
 Temporary Nix runtime replacements supply patched Node.js, Brotli, c-ares,
 OpenSSL, and SQLite where stable nixpkgs is behind. Library replacements check exported
@@ -38,7 +41,7 @@ symbols, SONAME compatibility, and actual APIs before deployment. They retire
 automatically when nixpkgs reaches the minimum versions.
 The current floors are Node.js 22.23.4, 24.22.1 and 26.12.1 from the
 [October security release](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases),
-and [Bun 1.4.4](https://bun.sh/blog/bun-v1.4.4).
+and [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5).
 Hermes' locked cryptography wheel also has a compatible package override for
 50.0.2 with OpenSSL 4.0.3, checked with AES-GCM, X.509, and a local TLS handshake.
 Its Brotli Python binding is similarly patched to brotlicffi 1.2.1.0, with the
@@ -47,7 +50,7 @@ loaded native decoder version and compression round trip checked directly.
 | Component | Schedule, Eastern time | Validation and recovery |
 | --- | --- | --- |
 | System and flake inputs | Sunday 03:00–03:15 | Full flake tests and system build; service, DNS and application health; generation and application-state recovery |
-| Codex CLI | Daily 04:30–04:45 | Same build and health gates; idle remote-server refresh every five minutes |
+| Codex CLI | Daily 04:30–04:45 | Full build and tests, core service checks, deployed CLI verification, and idle remote-server refresh every five minutes |
 | Hermes | Sunday 05:00–05:15 | Latest stable release, idle gateway gate, package/runtime version and backend health |
 | Hermes MCP dependencies | Tuesday 05:00–05:15 | npm/pip and installed Google API/OAuth updates, Python refresh, browser/MCP smoke checks, directory rollback |
 | AdGuard Home | Wednesday 05:00–05:15 | Image pull, config snapshot, HTTP and DNS checks, image/config rollback |
@@ -55,7 +58,9 @@ loaded native decoder version and compression round trip checked directly.
 | GitHub Actions runners | Hourly retry; package rebuild at least weekly | Official stable vendor image, Ubuntu package updates, Node 24 checks, idle replacement, registration health and image rollback |
 | Development boxes | Sunday 07:00 and hourly retry | Refreshed Node 24/Bun/Codex/Claude/uv pins, package rebuild, runtime/tool checks, existing agent/project locks, image/config rollback |
 
-Warden updates use Node 22/npm 10 with strict engine checks. Its launcher follows
+Warden updates use the dedicated `warden-nixpkgs` input for Node 22.23.5
+and npm 10.9.11. Revisit this pin when Warden accepts newer Node minor
+versions. Its launcher follows
 the installed manifest, keeping older releases on Node 24 and restoring that
 runtime choice on rollback. Browser tooling continues to use Node 24.
 
@@ -63,9 +68,23 @@ Maintenance does not advance user skills/plugin locks or modify project source.
 Stopped dev projects and on-demand Sonarr/Radarr stay stopped. Docker upgrades
 quiesce idle CI/dev workloads and restore their prior running set; active or unknown
 work defers deployment. Live restore provides additional protection during daemon
-replacement, but does not replace these checks.
-Nix builds have low I/O priority and bounded SSD operations to reduce contention
-with live services during cold downloads and builds.
+replacement. The TokenEye proxy holds a development shell for its lifetime.
+Before Docker or its project image can change, the owner checks Codex threads,
+background terminals, both routing listeners and live connections twice. An
+idle proxy is stopped under the host deployment lock. Normal fleet and dev
+locks still apply. After the project locks are released the owner restores the
+previously active proxy and verifies both routes, including on failure. The
+system updater records a busy proxy in
+`/var/lib/nixos-updates/waiting-for-headroom`. A 30-minute timer probes again
+before starting a fresh guarded update. Dev runtime maintenance retries hourly.
+
+Runner and development image builds share the system updater's maintenance
+lock. When busy, their hourly timers retry. The daily Nix store optimizer
+also skips a busy maintenance window. The scheduled shopping backup
+waits up to eight hours for the same lock before starting its snapshot.
+Nix maintenance runs with low I/O priority and an 8 MB/s write limit per
+service on the root SSD. Host writeback starts at 32 MiB of dirty memory
+and throttles writers at 256 MiB.
 
 ## Source and state ownership
 
@@ -96,10 +115,19 @@ readiness, or has setup/database maintenance running. Intentional maintenance
 remains under administrator control; recovery never clears it automatically.
 
 The recovery timer checks every minute and starts stopped critical services and
-Nextcloud's cron timer when no deployment or update holds their locks. Health
+Nextcloud's cron timer when no deployment or MCP refresh holds their locks.
+Recovery remains available throughout Nix downloads and builds. Health
 checks exercise Nextcloud's status, login page, and WebDAV authentication. They
 also require the cron timer to remain active. Failed rollbacks retain their
 snapshots for manual inspection rather than overwriting newly accepted work.
+
+Scheduled updates wait for the preceding update to release the maintenance
+lock. Deployments and rollbacks verify that the running system and
+boot default match the intended generation. Codex updates that leave application,
+Nginx, and Tailscale units unchanged allow the recovery timer to monitor Hermes
+and the private HTTPS endpoints independently. Hermes changes still require the gateway's idle and readiness
+checks. Tailnet HTTPS checks report a deferral when Tailscale requires login or
+device approval. Local TLS and authentication checks remain active.
 
 ## Inspection and recovery
 

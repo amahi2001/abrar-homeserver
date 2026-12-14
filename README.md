@@ -13,6 +13,7 @@ controlled cutover, verification, and rollback procedure.
 | --- | --- | --- |
 | Hermes Agent | Telegram/CLI automation and media workflow | Outbound only |
 | Hermes Dashboard | Hermes Desktop web/TUI endpoint | Tailscale `:9119` |
+| Hermes WebUI | Hermex login and chat | Tailscale HTTPS at `hermes.amahi.dev` |
 | 9Router | OpenAI-compatible gateway for Claude Mem and other clients | Public HTTPS at `https://router.amahi.dev/v1` with a 9Router bearer key |
 | Claude Mem | Persistent memory for Amahi's host Claude Code and Codex sessions | Token-authenticated worker on `127.0.0.1:37777` |
 | Cockpit | Server administration | Tailscale `:9090` |
@@ -177,7 +178,7 @@ Runtime state and credentials do not belong in Git. They live under
 
 ## JavaScript runtime
 
-Bun 1.4.4 and the fixed Node release lines are minimum security versions in
+Bun 1.4.5 and the fixed Node release lines are minimum security versions in
 `configuration.nix` and `runtime-security.nix`. Newer nixpkgs packages take precedence. Development-image
 Node and Bun pins advance through the guarded system updater.
 

@@ -27,12 +27,14 @@ class StateTests(unittest.TestCase):
         self.uploads = self.root / "uploads"
         self.uploads.mkdir()
         (self.uploads / "user-file").write_text("keep uploads")
-        self.original_active = {"hermes-agent.service", "hermes-dashboard.service", "phpfpm-nextcloud.service",
+        self.original_active = {"hermes-agent.service", "hermes-dashboard.service", "hermes-webui.service",
+                                "phpfpm-nextcloud.service",
                                 "vaultwarden.service", "nextcloud-cron.timer", "media-organizer.timer"}
         self.active = self.original_active.copy()
         self.calls = []
         self.fail_dump = False
         self.busy = False
+        self.web = {"active_streams": 0, "active_runs": 0}
         self.maintenance = False
 
     def run_command(self, args, *, output=None, input_file=None):
@@ -48,6 +50,8 @@ class StateTests(unittest.TestCase):
         if args[:2] == [state.OCC, "maintenance:mode"]:
             self.maintenance = args[-1] == "--on"
         if args[0] == "curl":
+            if args[-1].endswith("/health"):
+                return json.dumps(self.web)
             return json.dumps({"gateway_running": True, "gateway_busy": self.busy,
                                "gateway_drainable": True, "active_agents": int(self.busy), "active_sessions": 1})
         if state.PG_DUMP in args:
@@ -79,7 +83,7 @@ class StateTests(unittest.TestCase):
 
         def check(status):
             def commands(args):
-                return json.dumps(status) if args[0] == "curl" else self.run_command(args)
+                return json.dumps(status) if args[-1].endswith("/api/status") else self.run_command(args)
             state.require_hermes_idle(commands)
 
         check(idle)
@@ -87,6 +91,16 @@ class StateTests(unittest.TestCase):
             with self.subTest(missing=field):
                 with self.assertRaisesRegex(RuntimeError, "Hermes is busy"):
                     check({key: value for key, value in idle.items() if key != field})
+
+    def test_active_or_unknown_webui_work_blocks_quiescing(self):
+        for field in ("active_runs", "active_streams"):
+            for value in (1, None):
+                with self.subTest(field=field, value=value):
+                    self.web[field] = value
+                    with self.assertRaisesRegex(RuntimeError, "WebUI"):
+                        state.pause(self.run_command)
+                    self.assertEqual(self.active, self.original_active)
+            self.web[field] = 0
 
     def test_backup_quiesces_then_resume_restores_only_original_active_units(self):
         self.backup()
@@ -299,7 +313,8 @@ class StateTests(unittest.TestCase):
         before = len(self.calls)
         state.restore(self.directory, self.run_command, paths=self.paths)
         self.assertFalse(self.active)
-        self.assertFalse(any(args[0] == "curl" for args in self.calls[before:]))
+        probes = [args[-1] for args in self.calls[before:] if args[0] == "curl"]
+        self.assertEqual(set(probes), {"http://127.0.0.1:8787/health"})
 
     def test_rollback_preserves_new_work_accepted_after_resume(self):
         self.backup()

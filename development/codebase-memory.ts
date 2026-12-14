@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 
 const binary = "/opt/codebase-memory-mcp/codebase-memory-mcp";
 // Source checkouts, including nested repos/worktrees; never index tool/dependency caches.
-const excluded = new Set([".git", "node_modules", "target", "dist", ".venv", "venv", "vendor", ".cache", ".local", ".bun", ".npm", ".cargo", ".rustup", ".agents", ".claude", ".codex", ".config"]);
+const excluded = new Set([".git", "node_modules", "build", "target", "dist", ".venv", "venv", "vendor", ".cache", ".local", ".bun", ".npm", ".cargo", ".rustup", ".agents", ".claude", ".codex", ".config"]);
 
 export function repositories(roots: string[]): string[] {
   const seen = new Set<string>(), repos = new Set<string>();

@@ -11,7 +11,7 @@ import subprocess
 TIMERS = ("nextcloud-cron.timer", "media-organizer.timer", "youtube-queue-worker.timer")
 SERVICES = (
     "youtube-queue-worker.service", "media-organizer.service", "nextcloud-cron.service",
-    "hermes-dashboard.service", "hermes-agent.service", "phpfpm-nextcloud.service",
+    "hermes-webui.service", "hermes-dashboard.service", "hermes-agent.service", "phpfpm-nextcloud.service",
     "vaultwarden.service", "jellyfin.service", "prowlarr.service", "sonarr.service", "radarr.service",
 )
 UNITS = TIMERS + SERVICES
@@ -92,6 +92,11 @@ def load(directory, paths=PATHS, *, complete=False):
 
 
 def require_hermes_idle(run):
+    if active("hermes-webui.service", run):
+        web = json.loads(run(["curl", "--fail", "--silent", "--show-error", "--max-time", "10",
+                              "http://127.0.0.1:8787/health"]))
+        if web.get("active_streams") != 0 or web.get("active_runs") != 0:
+            raise RuntimeError("Hermes WebUI has active or unknown work")
     if not active("hermes-agent.service", run):
         return
     status = json.loads(run(["curl", "--fail", "--silent", "--show-error", "--max-time", "10",

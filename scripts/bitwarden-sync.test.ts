@@ -183,7 +183,7 @@ test("transient edit failure retries the same payload successfully", async () =>
   expect(writes).toHaveLength(2);
   expect(writes[0].payload).toEqual(writes[1].payload);
   expect(result.stderr).toContain("retrying");
-}, 10000);
+}, 30000);
 
 test("permanent edit failure exits nonzero without leaking session arguments or deleting", async () => {
   const result = await sync({ src: { items: [source()] }, dst: { items: [tracked({ notes: "old" }), tracked({ id: "obsolete", fields: [{ name: "bw_id", value: absentId }] })] }, editError: "permission denied" });

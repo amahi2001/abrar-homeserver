@@ -66,6 +66,12 @@ class UpdateTests(unittest.TestCase):
         self.previous.mkdir()
         self.target = self.root / "target-system"
         self.target.mkdir()
+        for system in (self.previous, self.target):
+            (system / "etc/systemd/system").mkdir(parents=True)
+        self.current_system = self.root / "current-system"
+        self.profile = self.root / "profile"
+        self.set_generation(self.current_system, self.previous)
+        self.set_generation(self.profile, self.previous)
         self.hook = "/test/service-state"
         self.calls = []
         self.health = []
@@ -88,6 +94,10 @@ class UpdateTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
+    def set_generation(self, link, system):
+        link.unlink(missing_ok=True)
+        link.symlink_to(system)
+
     def run_command(self, args):
         self.calls.append(args)
         if self.failure and self.failure(args):
@@ -99,6 +109,15 @@ class UpdateTests(unittest.TestCase):
             return json.dumps({"path": self.evaluated_package or self.expected_package, "version": "0.22.2"})
         if args[:2] == ["nix", "build"]:
             Path(args[args.index("--out-link") + 1]).symlink_to(self.target)
+        if args[:2] == ["nixos-rebuild", "switch"]:
+            self.set_generation(self.current_system, self.target)
+            self.set_generation(self.profile, self.target)
+        if args[0] == "nix-env":
+            self.set_generation(self.profile, Path(args[-1]))
+        if args[0] == str(self.previous / "bin/switch-to-configuration"):
+            self.set_generation(self.current_system, self.previous)
+        if args == [str(self.current_system / "sw/bin/codex"), "--version"]:
+            return "codex-cli 0.177.4"
         if args[0] == "curl":
             if args[-1] == "https://nodejs.org/dist/index.json":
                 return json.dumps([{"version": "v26.12.1"}, {"version": "v24.22.2"}, {"version": "v24.22.1"}])
@@ -119,13 +138,13 @@ class UpdateTests(unittest.TestCase):
             return json.dumps(["node@sha256:" + "b" * 64])
         return ""
 
-    def verify(self, run, version=None):
-        self.health.append(version)
+    def verify(self, run, version=None, *, check_hermes=True):
+        self.health.append(version if check_hermes else "core only")
 
     def perform(self, task="codex", **kwargs):
         return update.update(task, source=self.source, state_dir=self.root / "state",
                              canonical=self.canonical, backup_hook=self.hook,
-                             current_system=self.previous, run=self.run_command,
+                             current_system=self.current_system, system_profile=self.profile, run=self.run_command,
                              deployment_lock=self.root / "deployment.lock",
                              verify=kwargs.pop("verify", self.verify), **kwargs)
 
@@ -307,13 +326,15 @@ class UpdateTests(unittest.TestCase):
         self.change_pins = False
         self.perform()
         self.assertFalse(self.switched())
-        self.assertEqual(self.health, ["0.22.2"])
+        self.assertEqual(self.health, ["core only"])
         self.assertEqual(self.hook_actions(), [])
+        update.running_hermes_package.assert_not_called()
 
     def test_unchanged_pins_still_refresh_an_idle_stale_gateway(self):
         self.change_pins = False
         self.expected_package = "/nix/store/new-hermes"
-        self.perform()
+        with patch.object(update, "update_hermes_pin"):
+            self.perform("hermes")
         self.assertFalse(self.switched())
         self.assertEqual(self.running_package, self.expected_package)
         self.assertIn(["systemctl", "restart", "hermes-agent.service"], self.calls)
@@ -330,7 +351,8 @@ class UpdateTests(unittest.TestCase):
         self.change_pins = False
         self.expected_package = "/nix/store/grafted-hermes-agent-env"
         self.evaluated_package = "/nix/store/ungrafted-hermes-agent"
-        self.perform()
+        with patch.object(update, "update_hermes_pin"):
+            self.perform("hermes")
         self.assertFalse(self.switched())
         self.assertEqual(self.running_package, self.expected_package)
         update.gateway_package_from_system.assert_called_with(self.previous)
@@ -366,12 +388,36 @@ class UpdateTests(unittest.TestCase):
 
     def test_unchanged_application_units_skip_all_state_hooks_and_idle_gate(self):
         self.app_change = False
+        update.running_hermes_package.side_effect = RuntimeError("gateway unavailable")
         with patch.object(update, "require_hermes_idle") as idle:
             self.perform()
         self.assertTrue(self.switched())
         self.assertEqual(self.hook_actions(), [])
         idle.assert_not_called()
+        self.assertEqual(self.health, ["core only"])
+
+    def test_codex_update_checks_hermes_when_nginx_configuration_changes(self):
+        self.app_change = False
+        (self.target / "etc/systemd/system/nginx.service").write_text("new nginx configuration")
+        self.perform()
         self.assertEqual(self.health, ["0.22.2"])
+
+    def test_rollback_detects_previous_generation_that_was_not_activated(self):
+        original = self.run_command
+
+        def run(args):
+            if args[0] == str(self.previous / "bin/switch-to-configuration"):
+                return ""  # Command reported success without changing the live system.
+            return original(args)
+
+        def verify(run, version=None):
+            raise RuntimeError("new services are unhealthy")
+
+        self.run_command = run
+        with self.assertRaisesRegex(RuntimeError, "do not both match"):
+            self.perform(verify=verify)
+        self.assertEqual(self.profile.resolve(), self.previous)
+        self.assertEqual(self.current_system.resolve(), self.target)
 
     def test_no_application_changes_still_roll_back_a_failed_generation(self):
         self.app_change = False
@@ -384,7 +430,6 @@ class UpdateTests(unittest.TestCase):
     def test_docker_dropin_change_invokes_fleet_guard(self):
         for system in (self.previous, self.target):
             units = system / "etc/systemd/system"
-            units.mkdir(parents=True)
             for name in update.DOCKER_UNITS:
                 (units / name).write_text("same main unit")
             (units / "docker.service.d").mkdir()
@@ -405,7 +450,6 @@ class UpdateTests(unittest.TestCase):
         self.app_change = False
         for system in (self.previous, self.target):
             units = system / "etc/systemd/system"
-            units.mkdir(parents=True)
             for name in update.DOCKER_UNITS:
                 (units / name).write_text("unchanged Docker daemon")
             (units / "github-actions-app.service").write_text(f"ExecStart={system}-image")
@@ -450,7 +494,21 @@ class UpdateTests(unittest.TestCase):
             self.perform(fleet_factory=guard)
         self.assertLess(events.index("old-activation"), events.index("fleet-resume"))
 
-    def test_fleet_exit_failure_triggers_generation_rollback_and_manifest_recovery(self):
+    def test_busy_headroom_defers_system_update_before_stopping_anything(self):
+        self.docker_change = True
+        with patch.object(update, "fleet_module") as fleet, \
+                patch.object(update.headroom_maintenance, "owner_action",
+                             side_effect=update.headroom_maintenance.Busy):
+            with self.assertRaises(update.headroom_maintenance.Busy):
+                self.perform("all")
+            fleet.return_value.guard.assert_not_called()
+        self.assertFalse(self.switched())
+        self.assertEqual(self.hook_actions(), [])
+        self.assertTrue((self.root / "state/waiting-for-headroom").is_file())
+        self.assertEqual(json.loads((self.root / "state/latest.json").read_text())["status"], "deferred")
+
+    @patch.object(update.headroom_maintenance, "owner_action", return_value=None)
+    def test_fleet_exit_failure_triggers_generation_rollback_and_manifest_recovery(self, action):
         self.docker_change = True
         self.app_change = False
         events = []
@@ -479,7 +537,7 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "prior system/state were restored"):
                 self.perform()
         self.assertTrue(any(args[0] == "nix-env" for args in self.calls))
-        self.assertEqual(self.health, ["0.22.2", None])
+        self.assertEqual(self.health, ["core only", "core only"])
         module.resume.assert_called_once()
         self.assertEqual(module.resume.call_args.args[1], "runner-module")
         self.assertTrue(module.resume.call_args.args[0]["resumed"])
@@ -488,7 +546,8 @@ class UpdateTests(unittest.TestCase):
         self.assertLess(events.index("fleet-rollback-enter"), events.index("old-docker-activation"))
         self.assertLess(events.index("old-docker-activation"), events.index("fleet-rollback-exit"))
 
-    def test_partial_fleet_resume_with_new_work_blocks_docker_rollback(self):
+    @patch.object(update.headroom_maintenance, "owner_action", return_value=None)
+    def test_partial_fleet_resume_with_new_work_blocks_docker_rollback(self, action):
         self.docker_change = True
         self.app_change = False
         entered = []
@@ -509,7 +568,7 @@ class UpdateTests(unittest.TestCase):
                 self.perform()
         self.assertEqual(entered, ["fleet", "fleet-rollback"])
         self.assertFalse(any(args[0] in ("nix-env", str(self.previous / "bin/switch-to-configuration")) for args in self.calls))
-        self.assertEqual(self.health, ["0.22.2"])
+        self.assertEqual(self.health, ["core only"])
         self.assertEqual(self.hook_actions(), [])
         module.resume.assert_called_once()
         result = json.loads((self.root / "state/latest.json").read_text())
@@ -667,8 +726,7 @@ class RecoveryTests(unittest.TestCase):
         self.maintenance_lock = root / "maintenance.lock"
         self.deployment_lock = root / "deployment.lock"
         self.calls = []
-        self.states = {name + ".service": "active" for name in update.SERVICES}
-        self.states["nextcloud-cron.timer"] = "active"
+        self.states = dict.fromkeys(update.CRITICAL_UNITS, "active")
         health = patch.object(update, "health_check")
         self.health = health.start()
         self.addCleanup(health.stop)
@@ -773,6 +831,18 @@ class RecoveryTests(unittest.TestCase):
             update.main()
         self.assertEqual(error.exception.code, 2)
 
+    def test_scheduled_update_waits_for_recovery_instead_of_skipping_a_cycle(self):
+        lock = Mock()
+        with patch("sys.argv", ["system-update", "all"]), \
+                patch.object(update.Path, "open") as opened, \
+                patch.object(update.fcntl, "flock", side_effect=[BlockingIOError(), None]) as flock, \
+                patch.object(update, "update") as perform, \
+                patch.object(update.signal, "signal"), patch.object(update.os, "umask"):
+            opened.return_value.__enter__.return_value = lock
+            self.assertEqual(update.main(), 0)
+        self.assertEqual(flock.call_args_list[-1].args, (lock, fcntl.LOCK_EX))
+        perform.assert_called_once()
+
 
 class HealthTests(unittest.TestCase):
     def test_missing_optional_units_do_not_force_unrelated_app_restarts(self):
@@ -786,6 +856,8 @@ class HealthTests(unittest.TestCase):
 
     def run_command(self, args):
         self.calls.append(args)
+        if args[:2] == ["tailscale", "status"]:
+            return json.dumps(self.tailnet)
         if args[0] == "dig":
             return "status: NOERROR\nlocalhost. 60 IN A 127.0.0.1\n"
         if args[0] == "curl":
@@ -812,6 +884,7 @@ class HealthTests(unittest.TestCase):
         self.nextcloud = {"installed": True, "maintenance": False, "needsDbUpgrade": False}
         self.gateway = {"gateway_running": True, "gateway_drainable": True,
                         "overall": "ok", "version": "0.22.2", "auth_required": True}
+        self.tailnet = {"BackendState": "Running", "TailscaleIPs": [update.TAILNET_IP]}
 
     def test_running_gateway_must_be_ready_to_serve(self):
         for drainable in (False, None):
@@ -901,12 +974,13 @@ class HealthTests(unittest.TestCase):
             self.assertNotIn("--fail", endpoint)
         self.assertIn("http://127.0.0.1:8222/alive", [args[-1] for args in self.calls])
         hermes = next(args for args in self.calls if args[-1] == "https://hermes.amahi.dev/health?deep=1")
-        self.assertEqual(hermes[hermes.index("--resolve") + 1], "hermes.amahi.dev:443:100.91.234.17")
+        self.assertIn("hermes.amahi.dev:443:127.0.0.1:9443", hermes)
+        self.assertTrue(any("hermes.amahi.dev:443:100.91.234.17" in args for args in self.calls))
         self.assertEqual(hermes[hermes.index("--noproxy") + 1], "*")
         self.assertIn("http://127.0.0.1:9119/api/status", [args[-1] for args in self.calls])
         self.assertIn("https://hermes.amahi.dev/api/auth/status", [args[-1] for args in self.calls])
         protected = next(args for args in self.calls if args[-1] == "https://hermes.amahi.dev/api/sessions")
-        self.assertEqual(protected[protected.index("--resolve") + 1], "hermes.amahi.dev:443:100.91.234.17")
+        self.assertIn("hermes.amahi.dev:443:127.0.0.1:9443", protected)
         self.assertEqual(protected[protected.index("--noproxy") + 1], "*")
         self.assertNotIn("--fail", protected)
         transmission = next(args for args in self.calls if args[-1].endswith("/transmission/rpc"))
@@ -914,6 +988,26 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(transmission[-1], "https://nix-server.tailcb7cdb.ts.net/transmission/rpc")
         self.assertEqual(transmission[transmission.index("--noproxy") + 1], "*")
         self.assertNotIn("--fail", transmission)
+
+    def test_codex_only_update_checks_core_without_requiring_private_endpoints(self):
+        self.tailnet = {"BackendState": "Stopped"}
+        update.health_check(self.run_command, check_hermes=False)
+        self.assertIn("https://cloud.amahi.dev/status.php", [args[-1] for args in self.calls])
+        self.assertFalse(any(args[0] == "tailscale" or "hermes.amahi.dev" in args[-1] for args in self.calls))
+
+    def test_expired_tailnet_keeps_local_tls_and_auth_checks_without_network_timeouts(self):
+        self.tailnet = {"BackendState": "NeedsLogin", "TailscaleIPs": None}
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            update.health_check(self.run_command)
+        self.assertIn("NeedsLogin", output.getvalue())
+        self.assertTrue(any("hermes.amahi.dev:443:127.0.0.1:9443" in args for args in self.calls))
+        self.assertFalse(any(update.TAILNET_IP in " ".join(args) for args in self.calls))
+        self.assertFalse(any(args[-1].endswith("/transmission/rpc") for args in self.calls))
+
+    def test_running_tailnet_with_missing_service_ip_fails_checks(self):
+        self.tailnet["TailscaleIPs"] = []
+        with self.assertRaisesRegex(RuntimeError, "configured service address"):
+            update.health_check(self.run_command)
 
     def test_configured_legacy_host_checked_even_if_the_key_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:

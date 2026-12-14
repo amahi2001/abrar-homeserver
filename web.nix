@@ -7,20 +7,23 @@
 }:
 let
   hermesPython = config.services.hermes-agent.package.hermesVenv;
+  hermesWebuiDir = "/var/lib/hermes/hermes-webui";
+  hermesWebui = pkgs.writeShellScript "hermes-webui" ''
+    set -eu
+    : "''${HERMES_WEBUI_PASSWORD:?Set HERMES_WEBUI_PASSWORD in ${hermesWebuiDir}/.env}"
+    export HERMES_HOME=/var/lib/hermes/.hermes
+    export HERMES_WEBUI_STATE_DIR=/var/lib/hermes/.hermes/webui
+    export HERMES_WEBUI_PYTHON=${hermesPython}/bin/python3
+    HERMES_WEBUI_AGENT_DIR="$(${hermesPython}/bin/python3 -I -B -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("run_agent").origin))')"
+    export HERMES_WEBUI_AGENT_DIR
+    export HERMES_WEBUI_SERVER_CWD=/var/lib/hermes/workspace
+    export HERMES_WEBUI_TRUST_FORWARDED_PROTO=1 HERMES_WEBUI_DISABLE_LOCAL_VENV=1
+    export HERMES_WEBUI_PRESERVE_ENV=1 PYTHONDONTWRITEBYTECODE=1
+    exec ${hermesPython}/bin/python3 ${hermesWebuiDir}/bootstrap.py \
+      --no-browser --foreground --skip-agent-install --host 127.0.0.1 8787
+  '';
   hermesWebuiStart = pkgs.writeShellScriptBin "hermes-webui-start" ''
-    set -euo pipefail
-    webui_agent_dir="$(${hermesPython}/bin/python3 -I -B -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("run_agent").origin))')"
-    exec /run/wrappers/bin/sudo -n -u hermes ${pkgs.coreutils}/bin/env \
-      HERMES_HOME=/var/lib/hermes/.hermes \
-      HERMES_WEBUI_STATE_DIR=/var/lib/hermes/.hermes/webui \
-      HERMES_WEBUI_PYTHON=${hermesPython}/bin/python3 \
-      HERMES_WEBUI_AGENT_DIR="$webui_agent_dir" \
-      HERMES_WEBUI_SERVER_CWD=/var/lib/hermes/workspace \
-      HERMES_WEBUI_HOST=127.0.0.1 HERMES_WEBUI_PORT=8787 \
-      HERMES_WEBUI_TRUST_FORWARDED_PROTO=1 \
-      HERMES_WEBUI_DISABLE_LOCAL_VENV=1 HERMES_WEBUI_START_GRACE=30 \
-      PYTHONDONTWRITEBYTECODE=1 \
-      /var/lib/hermes/hermes-webui/ctl.sh start --skip-agent-install
+    exec /run/wrappers/bin/sudo -n ${pkgs.systemd}/bin/systemctl start hermes-webui.service
   '';
   # Only the existing installation opts in during its client migration.
   legacyTransmissionHost = import ./tailnet-legacy-host.nix;
@@ -42,6 +45,33 @@ in
     "buildfleet/transmission-legacy-host".text = legacyTransmissionHost + "\n";
   };
   environment.systemPackages = [ hermesWebuiStart ];
+
+  systemd.services.hermes-webui = {
+    description = "Hermes WebUI for Hermex";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "hermes-agent.service" ];
+    environment.PATH = lib.mkForce "/run/current-system/sw/bin:/run/wrappers/bin";
+    serviceConfig = {
+      User = "hermes";
+      Group = "hermes";
+      WorkingDirectory = hermesWebuiDir;
+      EnvironmentFile = [
+        "-/var/lib/hermes/.hermes/.env"
+        "${hermesWebuiDir}/.env"
+      ];
+      UMask = "0077";
+      ExecStart = hermesWebui;
+      ExecStartPost = ''
+        ${pkgs.curl}/bin/curl --fail --silent --show-error --noproxy '*' --output /dev/null \
+          --retry 60 --retry-connrefused --retry-delay 2 --retry-max-time 120 --max-time 3 \
+          http://127.0.0.1:8787/health
+      '';
+      Restart = "always";
+      RestartSec = "5s";
+      TimeoutStartSec = "150s";
+      TimeoutStopSec = "120s";
+    };
+  };
 
   # Update SSH directly in Cloudflare; DuckDNS remains an independent fallback.
   services.ddclient = {
@@ -162,12 +192,20 @@ in
     recommendedOptimisation = true;
     recommendedGzipSettings = true;
 
-    # Address-specific vhosts cannot be selected through the public listener.
+    # The separate loopback TLS listener checks the same proxy and certificate
+    # even when the tailnet address is unavailable.
     virtualHosts."hermes.amahi.dev" = {
-      listen = tailnetListen;
+      listen = tailnetListen ++ [
+        {
+          addr = "127.0.0.1";
+          port = 9443;
+          ssl = true;
+        }
+      ];
       enableACME = true;
       onlySSL = true;
       extraConfig = ''
+        allow 127.0.0.1;
         allow 100.64.0.0/10;
         allow fd7a:115c:a1e0::/48;
         deny all;

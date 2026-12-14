@@ -10,6 +10,8 @@ staged=$(mktemp -d "$state/.issuer-XXXXXXXX")
 trap 'rm -rf "$staged"' EXIT
 tailscale cert --min-validity=168h --cert-file "$staged/cert.pem" --key-file "$staged/key.pem" "$name"
 openssl verify -purpose sslserver -verify_hostname "$name" -untrusted "$staged/cert.pem" "$staged/cert.pem"
+openssl x509 -in "$staged/cert.pem" -checkend 604800 -noout
+expiry=$(openssl x509 -in "$staged/cert.pem" -enddate -noout)
 openssl x509 -in "$staged/cert.pem" -pubkey -noout > "$staged/cert.pub"
 openssl pkey -in "$staged/key.pem" -pubout > "$staged/key.pub"
 cmp "$staged/cert.pub" "$staged/key.pub"
@@ -35,6 +37,7 @@ fi
 printf '%s %s;\n' "$name" "$version" > "$staged/active-map"
 chmod 0640 "$staged/active-map"
 mv -Tf "$staged/active-map" "$map"
+echo "Published TLS certificate for $name expires ${expiry#notAfter=}."
 
 # Both consumers pin a complete version. A failed Cockpit start can be retried
 # even if publication succeeded on the previous run.
