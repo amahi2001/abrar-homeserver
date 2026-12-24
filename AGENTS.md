@@ -27,7 +27,7 @@ Two **separate** systemd services:
 
 | Service | Purpose | Port |
 |---------|---------|------|
-| `hermes-agent.service` | Gateway for Telegram, CLI and the native Webapp | Loopback 9120 (private) or 9121 (Nous) |
+| `hermes-agent.service` | Gateway for Telegram, CLI and the native Webapp | Loopback 9120 (private) or 9121 (token) |
 | `hermes-dashboard.service` | Web UI for Hermes Desktop app | 9119 (Tailscale only) |
 
 Hermex uses the existing WebUI checkout at `/var/lib/hermes/hermes-webui`.
@@ -48,24 +48,27 @@ The dashboard requires:
 - Tailscale for transport security (no HTTPS needed within the mesh)
 
 Hermes Mobile uses the native gateway Webapp. The default private route uses
-the existing dashboard credentials. The public route uses only the owning
-Nous Portal account. Keep `dashboard.public_url`, Hermex and Tailscale Serve
+the existing dashboard credentials. The public route uses a separate deployment
+session token. Keep `dashboard.public_url`, Hermex and Tailscale Serve
 separate. The startup test exercises both modes and the private dashboard.
 
 ### Enabling the public Webapp
 
 - Point the DNS-only CNAME `agent.amahi.dev` to `ssh.amahi.dev`. Nginx uses
   Cloudflare DNS validation for the certificate. The route returns 503 until enabled.
-- Register the callback `https://agent.amahi.dev/auth/callback` in Nous Portal.
-  Put `HERMES_DASHBOARD_OAUTH_CLIENT_ID=agent:<instance_id>` in root-only
-  `/var/lib/hermes-webapp/portal.env`. Keep it out of the shared Hermes dotenv.
-- While the gateway is idle, restart it. Its managed configuration selects
-  loopback port 9121 and disables deployment-token sign-in. Verify that only
-  `nous` is advertised, password and dashboard bearer requests are denied, and
-  the OAuth redirect uses the registered callback before creating the root-owned
-  empty file `/var/lib/hermes-webapp/ready`. Use Browser sign-in from the app.
-- To revert, remove `ready` first, move `portal.env` aside, then restart the
-  idle gateway and check private login on 9444. Do not proxy public traffic to 9120.
+- Before provisioning or rotating, remove `/var/lib/hermes-webapp/ready`.
+  Generate 48 random bytes encoded as 64 URL-safe base64 characters and save in
+  Vaultwarden and `/var/lib/hermes-webapp/credentials/token` (root, 0600).
+  Keep the directory at 0700 and the secret out of Git, Nix and the shared dotenv.
+  systemd passes the file to the gateway as `mobile_token` at service start.
+- Restart the idle gateway and test loopback port 9121 with the public Host.
+  Verify authenticated API and WebSocket access, rejection of anonymous and
+  dashboard credentials and an empty interactive provider list. Only then
+  create the root-owned empty file `/var/lib/hermes-webapp/ready` and repeat
+  over HTTPS. The app uses Token. This grants full access without browser login.
+- To revert, remove `ready` first, move the token outside the credential
+  directory, then restart the idle gateway and check private login on 9444.
+  Never proxy public traffic to 9120. Rotation requires a gateway restart.
 
 ### hermes.nix highlights
 
@@ -189,7 +192,7 @@ networking.firewall.interfaces.tailscale0 = {
 - Stable Hermex/WebUI URL: `https://hermes.amahi.dev` (Tailscale only)
 - Separate built-in dashboard: `http://nix-server.tailcb7cdb.ts.net:9119`
 - Hermes Mobile in private mode: `https://nix-server.tailcb7cdb.ts.net:9444` (Username & Password)
-- Hermes Mobile in Nous mode: `https://agent.amahi.dev` (Browser)
+- Hermes Mobile in token mode: `https://agent.amahi.dev` (Token, private 9444 redirects here)
 - Preserve client URLs when replacing backends. No connected clients does not
   establish that an endpoint is unused; do not retire it on that basis.
 - Keep the HTTPS and authentication deployment health checks for this endpoint.

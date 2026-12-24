@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 
 TOKEN = "hermes-startup-check-synthetic-token"
+MOBILE_TOKEN = "m" * 64
 REFUSED = "public-url auth gate rejected missing provider"
 
 
@@ -21,8 +22,10 @@ def probe(role, command):
 
     sys.addaudithook(offline)
     assert command[1] == role, command
+    from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.plugins import discover_plugins
 
+    load_hermes_dotenv(load_external_secrets=False)
     discover_plugins()
     from hermes_cli import web_server
     from hermes_cli.dashboard_auth import InvalidCredentialsError, get_provider, list_providers
@@ -46,10 +49,12 @@ def probe(role, command):
         raise
 
     assert web_server.app.state.auth_required, "Public URL did not enable authentication"
-    if role == "gateway" and os.environ.get("HERMES_DASHBOARD_OAUTH_CLIENT_ID"):
+    if role == "gateway" and os.environ.get("CREDENTIALS_DIRECTORY"):
         assert port == 9121 and webapp.public_url == "https://agent.amahi.dev"
-        assert [p.name for p in list_providers()] == ["nous"]
-        assert get_provider("nous").single_account
+        assert [p.name for p in list_providers()] == ["session-token"]
+        provider = get_provider("session-token")
+        assert provider.verify_session(access_token=MOBILE_TOKEN) is not None
+        assert provider.verify_session(access_token=TOKEN) is None
         return 0
     if role == "gateway":
         assert port == 9120
@@ -128,11 +133,16 @@ builtin source "$1"
         print("gateway without auth exports: rejected by upstream public-URL gate")
 
         # The shared dotenv still contains the dashboard token in production.
-        (home / "config.yaml").write_text("dashboard: {}\n")
-        environment["HERMES_DASHBOARD_OAUTH_CLIENT_ID"] = "agent:offline-startup-check"
+        (home / ".env").write_text(f"HERMES_DASHBOARD_SESSION_TOKEN={TOKEN}\n")
+        environment["CREDENTIALS_DIRECTORY"] = directory
+        credential = home / "mobile_token"
+        credential.write_text("short\n")
         result = run(args.gateway)
-        assert result.returncode == 0, f"Portal isolation failed:\n{result.stdout}{result.stderr}"
-        print("public gateway: only the single-account Nous provider is registered")
+        assert result.returncode != 0 and "Invalid Hermes mobile credential" in result.stderr
+        credential.write_text(f"{MOBILE_TOKEN}\n")
+        result = run(args.gateway)
+        assert result.returncode == 0, f"Token isolation failed:\n{result.stdout}{result.stderr}"
+        print("public gateway: only the mobile token is accepted")
 
 
 if __name__ == "__main__":

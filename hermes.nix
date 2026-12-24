@@ -46,8 +46,8 @@ let
   );
 
   # Only the gateway receives this overlay. The private dashboard retains its token.
-  portalPolicy = pkgs.writeTextDir "config.yaml" (builtins.toJSON {
-    dashboard.session_token_auth.enabled = false;
+  mobilePolicy = pkgs.writeTextDir "config.yaml" (builtins.toJSON {
+    dashboard.session_token_auth.enabled = true;
     webapp = {
       enabled = true;
       host = "127.0.0.1";
@@ -69,9 +69,16 @@ let
     fi
     unset GATEWAY_ALLOW_ALL_USERS
 
-    if [[ -n "''${HERMES_DASHBOARD_OAUTH_CLIENT_ID:-}" ]]; then
-      export HERMES_MANAGED_DIR=${portalPolicy}
-      unset HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+    # systemd prefixes each file in the credential directory with "mobile_".
+    if [[ -n "''${CREDENTIALS_DIRECTORY:-}" && -e "$CREDENTIALS_DIRECTORY/mobile_token" ]]; then
+      if [[ ! $(<"$CREDENTIALS_DIRECTORY/mobile_token") =~ ^[A-Za-z0-9_-]{64}$ ]]; then
+        echo "Invalid Hermes mobile credential" >&2
+        exit 1
+      fi
+      export HERMES_MANAGED_DIR=${mobilePolicy}
+      export HERMES_DASHBOARD_SESSION_TOKEN="file:$CREDENTIALS_DIRECTORY/mobile_token"
+      unset HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD HERMES_DASHBOARD_BASIC_AUTH_SECRET
+      unset HERMES_DASHBOARD_OAUTH_CLIENT_ID HERMES_DASHBOARD_OIDC_CLIENT_ID
     else
       # Private mode uses a different port, unreachable from the public vhost.
       : "''${HERMES_DASHBOARD_SESSION_TOKEN:?Set HERMES_DASHBOARD_SESSION_TOKEN in /var/lib/hermes/env}"
@@ -393,7 +400,7 @@ in
   systemd.services.hermes-agent.serviceConfig.SupplementaryGroups = [ "wheel" ];
   systemd.services.hermes-agent.serviceConfig.NoNewPrivileges = lib.mkForce false;
   systemd.services.hermes-agent.serviceConfig.ExecStart = lib.mkForce hermesGateway;
-  systemd.services.hermes-agent.serviceConfig.EnvironmentFile = [ "-/var/lib/hermes-webapp/portal.env" ];
+  systemd.services.hermes-agent.serviceConfig.LoadCredential = [ "mobile:/var/lib/hermes-webapp/credentials" ];
   # Permit sidecars in organized libraries without remounting the gateway root.
   systemd.services.hermes-agent.serviceConfig.ReadWritePaths = lib.mkAfter [
     "/var/lib/media-queue"

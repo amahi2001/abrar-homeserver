@@ -57,7 +57,10 @@ in
   # Hermes Mobile uses the gateway's Webapp and its existing sign-in providers.
   services.hermes-agent.settings.webapp = webapp;
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ mobilePort ];
-  systemd.tmpfiles.rules = [ "d /var/lib/hermes-webapp 0755 root root -" ];
+  systemd.tmpfiles.rules = [
+    "d /var/lib/hermes-webapp 0755 root root -"
+    "d /var/lib/hermes-webapp/credentials 0700 root root -"
+  ];
 
   systemd.services.hermes-webui = {
     description = "Hermes WebUI for Hermex";
@@ -247,14 +250,16 @@ in
         include /var/lib/tailscale-nginx-cert/published-*.map;
       }
     '';
-    # Open only after verifying the owner-bound Nous provider on its dedicated listener.
-    virtualHosts.hermes-portal = {
+    # Open only after verifying token-only access on the dedicated listener.
+    virtualHosts.hermes-agent = {
       serverName = "agent.amahi.dev";
       enableACME = true;
       forceSSL = true;
       extraConfig = ''
         if ($host != agent.amahi.dev) { return 421; }
+        # WebSocket clients may include a credential in the request URI.
         access_log off;
+        error_log /dev/null;
       '';
       locations."/" = {
         proxyPass = "http://127.0.0.1:9121";
