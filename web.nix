@@ -6,6 +6,14 @@
   ...
 }:
 let
+  tailnetHost = "nix-server.tailcb7cdb.ts.net";
+  mobilePort = 9444;
+  webapp = {
+    enabled = true;
+    host = "127.0.0.1";
+    port = 9120;
+    public_url = "https://${tailnetHost}:${toString mobilePort}";
+  };
   hermesPython = config.services.hermes-agent.package.hermesVenv;
   hermesWebuiDir = "/var/lib/hermes/hermes-webui";
   hermesWebui = pkgs.writeShellScript "hermes-webui" ''
@@ -45,6 +53,10 @@ in
     "buildfleet/transmission-legacy-host".text = legacyTransmissionHost + "\n";
   };
   environment.systemPackages = [ hermesWebuiStart ];
+
+  # Hermes Mobile uses the gateway's Webapp and its existing sign-in providers.
+  services.hermes-agent.settings.webapp = webapp;
+  networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ mobilePort ];
 
   systemd.services.hermes-webui = {
     description = "Hermes WebUI for Hermex";
@@ -228,7 +240,36 @@ in
         include /var/lib/tailscale-nginx-cert/published-*.map;
       }
     '';
-    virtualHosts."nix-server.tailcb7cdb.ts.net" = {
+    virtualHosts.hermes-mobile = {
+      serverName = tailnetHost;
+      listen = map (addr: addr // { port = mobilePort; }) tailnetListen;
+      onlySSL = true;
+      inherit (config.services.nginx.virtualHosts.${tailnetHost}) sslCertificate sslCertificateKey;
+      extraConfig = ''
+        if ($host != ${tailnetHost}) { return 421; }
+        allow 100.64.0.0/10;
+        allow fd7a:115c:a1e0::/48;
+        deny all;
+        access_log off;
+      '';
+      locations."/" = {
+        proxyPass = "http://${webapp.host}:${toString webapp.port}";
+        proxyWebsockets = true;
+        # Keep the port for Hermes Host/Origin checks and replace client-supplied forwarding headers.
+        recommendedProxySettings = false;
+        extraConfig = ''
+          proxy_set_header Host $host:$server_port;
+          proxy_set_header X-Forwarded-Host $host:$server_port;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+        '';
+      };
+    };
+    virtualHosts.${tailnetHost} = {
       default = legacyTransmissionHost != null;
       serverAliases = lib.optional (legacyTransmissionHost != null) legacyTransmissionHost;
       listen = tailnetListen;

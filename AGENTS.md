@@ -27,7 +27,7 @@ Two **separate** systemd services:
 
 | Service | Purpose | Port |
 |---------|---------|------|
-| `hermes-agent.service` | Gateway for Telegram/CLI conversations | n/a (outbound) |
+| `hermes-agent.service` | Gateway for Telegram, CLI and the native Webapp | 127.0.0.1:9120 |
 | `hermes-dashboard.service` | Web UI for Hermes Desktop app | 9119 (Tailscale only) |
 
 Hermex uses the existing WebUI checkout at `/var/lib/hermes/hermes-webui`.
@@ -47,7 +47,10 @@ The dashboard requires:
 - Session token in `/var/lib/hermes/env` as `HERMES_DASHBOARD_SESSION_TOKEN`
 - Tailscale for transport security (no HTTPS needed within the mesh)
 
-The gateway's local API also reads the shared `dashboard.public_url` setting.
+Hermes Mobile uses the gateway Webapp. `web.nix` sets `webapp.public_url` and
+proxies the Webapp over HTTPS on the Tailscale addresses. Keep the port in
+the Host header for WebSocket origin checks. Leave `dashboard.public_url`,
+Hermex and the Tailscale Serve routes separate.
 Both launch wrappers register basic authentication using the existing dashboard
 session token. `system.checks` verifies both wrappers against the upstream auth
 gate before a system build can deploy. Check both launch paths when changing
@@ -159,12 +162,12 @@ media paths have `rw`. The host `/` should remain `rw`.
 
 ## Firewall
 
-Port 9119 is **NOT** in `allowedTCPPorts` (no LAN access). It's only open on Tailscale:
+Ports 9119 and 9444 are open only on Tailscale. Port 9120 stays on loopback.
 
 ```nix
 networking.firewall.allowedTCPPorts = [ 22 80 443 53 8080 ];  # no 9119
 networking.firewall.interfaces.tailscale0 = {
-  allowedTCPPorts = [ 9119 9090 7878 8989 9696 ];  # Tailscale only
+  allowedTCPPorts = [ 9119 9444 9090 7878 8989 9696 ];  # Tailscale only
 };
 ```
 
@@ -174,6 +177,7 @@ networking.firewall.interfaces.tailscale0 = {
 - Tailscale IP: `100.91.234.17`
 - Stable Hermex/WebUI URL: `https://hermes.amahi.dev` (Tailscale only)
 - Separate built-in dashboard: `http://nix-server.tailcb7cdb.ts.net:9119`
+- Hermes Mobile Direct URL: `https://nix-server.tailcb7cdb.ts.net:9444` (Username & Password)
 - Preserve client URLs when replacing backends. No connected clients does not
   establish that an endpoint is unused; do not retire it on that basis.
 - Keep the HTTPS and authentication deployment health checks for this endpoint.
