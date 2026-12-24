@@ -57,6 +57,7 @@ in
   # Hermes Mobile uses the gateway's Webapp and its existing sign-in providers.
   services.hermes-agent.settings.webapp = webapp;
   networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ mobilePort ];
+  systemd.tmpfiles.rules = [ "d /var/lib/hermes-webapp 0755 root root -" ];
 
   systemd.services.hermes-webui = {
     description = "Hermes WebUI for Hermex";
@@ -162,6 +163,12 @@ in
       webroot = null;
       reloadServices = [ "nginx" ];
     };
+    certs."agent.amahi.dev" = {
+      dnsProvider = "cloudflare";
+      credentialFiles."CF_DNS_API_TOKEN_FILE" = "/var/lib/secrets/cloudflare-ddns-token";
+      webroot = null;
+      reloadServices = [ "nginx" ];
+    };
     certs."buildfleet.duckdns.org" = {
       domain = "buildfleet.duckdns.org";
       extraDomainNames = [ ];
@@ -240,6 +247,32 @@ in
         include /var/lib/tailscale-nginx-cert/published-*.map;
       }
     '';
+    # Open only after verifying the owner-bound Nous provider on its dedicated listener.
+    virtualHosts.hermes-portal = {
+      serverName = "agent.amahi.dev";
+      enableACME = true;
+      forceSSL = true;
+      extraConfig = ''
+        if ($host != agent.amahi.dev) { return 421; }
+        access_log off;
+      '';
+      locations."/" = {
+        proxyPass = "http://127.0.0.1:9121";
+        proxyWebsockets = true;
+        recommendedProxySettings = false;
+        extraConfig = ''
+          if (!-f /var/lib/hermes-webapp/ready) { return 503; }
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+        '';
+      };
+    };
     virtualHosts.hermes-mobile = {
       serverName = tailnetHost;
       listen = map (addr: addr // { port = mobilePort; }) tailnetListen;
@@ -258,6 +291,7 @@ in
         # Keep the port for Hermes Host/Origin checks and replace client-supplied forwarding headers.
         recommendedProxySettings = false;
         extraConfig = ''
+          if (-f /var/lib/hermes-webapp/ready) { return 303 https://agent.amahi.dev/; }
           proxy_set_header Host $host:$server_port;
           proxy_set_header X-Forwarded-Host $host:$server_port;
           proxy_set_header X-Forwarded-Proto $scheme;

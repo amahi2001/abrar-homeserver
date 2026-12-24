@@ -30,8 +30,11 @@ def probe(role, command):
     try:
         if role == "gateway":
             from gateway.run_api import GatewayDashboardMount
+            from gateway.webapp_listener import listener_plan
 
-            state = SimpleNamespace(bound_host="127.0.0.1", bound_port=0)
+            host, port, webapp, reason = listener_plan(Path(os.environ["HERMES_HOME"]))
+            assert host == "127.0.0.1" and webapp is not None, reason
+            state = SimpleNamespace(bound_host=host, bound_port=port, webapp=webapp)
             GatewayDashboardMount(SimpleNamespace(), state)._bind_state(web_server)
         else:
             host = command[command.index("--host") + 1]
@@ -43,6 +46,13 @@ def probe(role, command):
         raise
 
     assert web_server.app.state.auth_required, "Public URL did not enable authentication"
+    if role == "gateway" and os.environ.get("HERMES_DASHBOARD_OAUTH_CLIENT_ID"):
+        assert port == 9121 and webapp.public_url == "https://agent.amahi.dev"
+        assert [p.name for p in list_providers()] == ["nous"]
+        assert get_provider("nous").single_account
+        return 0
+    if role == "gateway":
+        assert port == 9120
     provider = get_provider("basic")
     assert provider is not None, "Bundled password provider was not registered"
     session = provider.complete_password_login(username="hermes", password=TOKEN)
@@ -65,6 +75,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hermes-startup-check-") as directory:
         home = Path(directory)
         (home / "config.yaml").write_text(
+            "webapp: {enabled: true, port: 9120, public_url: 'https://private.invalid:9444'}\n"
             "dashboard:\n"
             "  public_url: https://hermes-check.invalid\n"
             # Isolate the password provider even when the upstream runtime can
@@ -115,6 +126,13 @@ builtin source "$1"
             f"Missing-provider negative control did not fail closed:\n{result.stdout}{result.stderr}"
         )
         print("gateway without auth exports: rejected by upstream public-URL gate")
+
+        # The shared dotenv still contains the dashboard token in production.
+        (home / "config.yaml").write_text("dashboard: {}\n")
+        environment["HERMES_DASHBOARD_OAUTH_CLIENT_ID"] = "agent:offline-startup-check"
+        result = run(args.gateway)
+        assert result.returncode == 0, f"Portal isolation failed:\n{result.stdout}{result.stderr}"
+        print("public gateway: only the single-account Nous provider is registered")
 
 
 if __name__ == "__main__":
