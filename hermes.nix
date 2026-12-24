@@ -45,6 +45,17 @@ let
     builtins.readFile ./hermes-web-search-fallback.py
   );
 
+  # Only the gateway receives this overlay. The private dashboard retains its token.
+  portalPolicy = pkgs.writeTextDir "config.yaml" (builtins.toJSON {
+    dashboard.session_token_auth.enabled = false;
+    webapp = {
+      enabled = true;
+      host = "127.0.0.1";
+      port = 9121;
+      public_url = "https://agent.amahi.dev";
+    };
+  });
+
   # Derive the Telegram user allowlist at runtime from the private home-chat
   # identifier when no explicit allowlist is present. This keeps the identifier
   # out of the Nix store while replacing the unsafe global allow-all bypass.
@@ -58,11 +69,16 @@ let
     fi
     unset GATEWAY_ALLOW_ALL_USERS
 
-    # The gateway's local API shares the dashboard's public-URL auth gate.
-    : "''${HERMES_DASHBOARD_SESSION_TOKEN:?Set HERMES_DASHBOARD_SESSION_TOKEN in /var/lib/hermes/env}"
-    export HERMES_DASHBOARD_BASIC_AUTH_USERNAME=hermes
-    export HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$HERMES_DASHBOARD_SESSION_TOKEN"
-    export HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(${pkgs.coreutils}/bin/printf 'hermes-dashboard-session:%s' "$HERMES_DASHBOARD_SESSION_TOKEN" | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -d ' ' -f 1)"
+    if [[ -n "''${HERMES_DASHBOARD_OAUTH_CLIENT_ID:-}" ]]; then
+      export HERMES_MANAGED_DIR=${portalPolicy}
+      unset HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+    else
+      # Private mode uses a different port, unreachable from the public vhost.
+      : "''${HERMES_DASHBOARD_SESSION_TOKEN:?Set HERMES_DASHBOARD_SESSION_TOKEN in /var/lib/hermes/env}"
+      export HERMES_DASHBOARD_BASIC_AUTH_USERNAME=hermes
+      export HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$HERMES_DASHBOARD_SESSION_TOKEN"
+      export HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(${pkgs.coreutils}/bin/printf 'hermes-dashboard-session:%s' "$HERMES_DASHBOARD_SESSION_TOKEN" | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -d ' ' -f 1)"
+    fi
 
     exec ${config.services.hermes-agent.package}/bin/hermes gateway
   '';
@@ -377,6 +393,7 @@ in
   systemd.services.hermes-agent.serviceConfig.SupplementaryGroups = [ "wheel" ];
   systemd.services.hermes-agent.serviceConfig.NoNewPrivileges = lib.mkForce false;
   systemd.services.hermes-agent.serviceConfig.ExecStart = lib.mkForce hermesGateway;
+  systemd.services.hermes-agent.serviceConfig.EnvironmentFile = [ "-/var/lib/hermes-webapp/portal.env" ];
   # Permit sidecars in organized libraries without remounting the gateway root.
   systemd.services.hermes-agent.serviceConfig.ReadWritePaths = lib.mkAfter [
     "/var/lib/media-queue"
