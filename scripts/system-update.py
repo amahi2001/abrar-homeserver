@@ -38,6 +38,12 @@ HOST = "cloud.amahi.dev"
 HERMES_HOST = "hermes.amahi.dev"
 TAILNET_IP = "100.91.234.17"
 CONFIG = "nixosConfigurations.buildfleet-server.config"
+UPDATE_INPUTS = {
+    "all": [],
+    "os": ["nixpkgs", "security-nixpkgs"],
+    "codex": ["codex-cli"],
+    "hermes": ["hermes-agent"],
+}
 APPLICATION_UNITS = HERMES_UNITS + tuple(name + ".service" for name in (
     "vaultwarden", "jellyfin", "prowlarr",
     "sonarr", "radarr", "postgresql", "redis-nextcloud", "phpfpm-nextcloud",
@@ -117,7 +123,7 @@ def prune_successful(state_dir, current, log, *, now=None):
     histories = []
     for directory in state_dir.iterdir():
         if (directory.is_symlink() or not directory.is_dir()
-                or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-(all|codex|hermes)-[a-z0-9_]{8}", directory.name)):
+                or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-(all|os|codex|hermes)-[a-z0-9_]{8}", directory.name)):
             continue
         metadata = directory / "result.json"
         try:
@@ -555,8 +561,8 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
     run = run or (lambda args: command(args, log))
     log(f"Preparing {task} update from {source}; retained state: {directory}")
     try:
-        pending = state_dir / "waiting-for-headroom"
-        if task == "all":
+        pending = state_dir / ("waiting-for-os" if task == "os" else "waiting-for-headroom")
+        if task in ("all", "os"):
             pending.unlink(missing_ok=True)
         shutil.copytree(source, candidate, symlinks=True,
                         ignore=shutil.ignore_patterns(".git", "result"))
@@ -568,8 +574,7 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
             update_service_pins(candidate, run)
         if task in ("all", "hermes"):
             update_hermes_pin(candidate, run)
-        inputs = [] if task == "all" else ["codex-cli" if task == "codex" else "hermes-agent"]
-        run(["nix", "flake", "update", *inputs, "--flake", flake])
+        run(["nix", "flake", "update", *UPDATE_INPUTS[task], "--flake", flake])
         if all((candidate / name).read_bytes() == (source / name).read_bytes()
                for name in ("flake.nix", "flake.lock", "development/Dockerfile")):
             with host_deployment_lock(deployment_lock):
@@ -731,7 +736,7 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
         log("Update deployed and service checks passed")
         return directory
     except headroom_maintenance.Busy as error:
-        if task == "all":
+        if task in ("all", "os"):
             pending.touch()
         save("deferred", reason=str(error))
         log(str(error))
@@ -745,7 +750,7 @@ def update(task, *, source=Path("/etc/nixos-deployed"),
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("task", choices=("all", "codex", "hermes"), nargs="?", default="all")
+    parser.add_argument("task", choices=UPDATE_INPUTS, nargs="?", default="all")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Check service health without changing the host")
     mode.add_argument("--recover", action="store_true", help="Start stopped critical services and check health")
@@ -781,7 +786,7 @@ def main():
             update(args.task, source=args.source, state_dir=args.state_dir, backup_hook=args.backup_hook)
         return 0
     except headroom_maintenance.Busy:
-        return 75 if args.task == "all" else 1
+        return 75 if args.task in ("all", "os") else 1
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"System maintenance failed: {error}", flush=True)
         return 1

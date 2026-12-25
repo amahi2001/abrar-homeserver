@@ -245,7 +245,7 @@ nix run nixpkgs#gitleaks -- dir --redact --no-banner .
 ```
 
 Automatic updates build and test an isolated copy of the last deployed flake.
-Uncommitted administrator changes remain separate. System inputs deploy weekly;
+Uncommitted administrator changes remain separate. NixOS and its kernel update daily at 01:05–01:20 Eastern. Other system inputs deploy weekly;
 Codex deploys daily at 04:30–04:45 Eastern. Stateful application changes receive
 quiesced backups, service health checks, and recovery on failure. Docker upgrades
 also protect active CI and dev work. See [automatic maintenance and recovery](UPDATES.md)
