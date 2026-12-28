@@ -32,10 +32,17 @@ controlled cutover, verification, and rollback procedure.
 
 ### Umami
 
-Nginx exposes only `GET /stats/script.js` and `POST /stats/api/send` on `amahi.dev`.
+On `amahi.dev`, nginx serves the tracker, recorder and the live site's public
+recorder settings under `/stats/`. Only `/stats/api/send` and `/stats/api/record`
+accept uploads. Replay playback and management stay private.
+
+The hourly `umami-replay-retention.timer` expires live and demo replay chunks
+and their saved flags after 30 days. It leaves ordinary analytics intact.
+Check the two replay tables when upgrading Umami.
+
 [Open Umami](https://nix-server.tailcb7cdb.ts.net:9445/) over Tailscale to see
 the `amahi.dev` overview for the last 30 days with the full reports sidebar.
-If you recreate the website, update its ID in the root redirect in `web.nix`.
+If you recreate the website, update `umamiWebsite` in `web.nix`.
 For SSH access, run `ssh -N -L 3010:127.0.0.1:3010 amahi@ssh.amahi.dev`
 and open `http://127.0.0.1:3010`.
 

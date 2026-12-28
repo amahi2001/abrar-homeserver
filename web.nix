@@ -10,6 +10,35 @@ let
   mobilePort = 9444;
   umamiPort = 9445;
   umamiBackend = "http://127.0.0.1:${toString config.services.umami.settings.PORT}";
+  umamiWebsite = "9e544862-49ed-4ab9-abd0-61e976e2db73";
+  umamiRead = path: {
+    proxyPass = "${umamiBackend}${path}";
+    recommendedProxySettings = false;
+    extraConfig = ''
+      limit_except GET { deny all; }
+      proxy_pass_request_headers off;
+      proxy_pass_request_body off;
+      proxy_set_header Content-Length "";
+      access_log off;
+    '';
+  };
+  umamiCollect = path: size: {
+    proxyPass = "${umamiBackend}${path}";
+    recommendedProxySettings = false;
+    extraConfig = ''
+      limit_except POST { deny all; }
+      client_max_body_size ${size};
+      client_body_buffer_size ${size};
+      proxy_pass_request_headers off;
+      proxy_set_header Content-Type $content_type;
+      proxy_set_header User-Agent $http_user_agent;
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header X-Umami-Website-Id $http_x_umami_website_id;
+      proxy_set_header X-Umami-Hostname $host;
+      proxy_set_header X-Umami-Cache $http_x_umami_cache;
+      access_log off;
+    '';
+  };
   webapp = {
     enabled = true;
     host = "127.0.0.1";
@@ -74,6 +103,34 @@ in
     };
   };
   systemd.services.umami.after = [ "postgresql-setup.service" ];
+
+  # Self-hosted Umami keeps recordings indefinitely, including saved ones.
+  systemd.timers.umami-replay-retention.timerConfig.Persistent = true;
+  systemd.services.umami-replay-retention = {
+    description = "Expire portfolio and demo session replays after 30 days";
+    startAt = "hourly";
+    after = [ "postgresql.service" ];
+    path = [ config.services.postgresql.package ];
+    serviceConfig = {
+      Type = "oneshot";
+      User = "umami";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+    };
+    script = ''
+      psql -X -v ON_ERROR_STOP=1 -d umami <<'SQL'
+      WITH expired AS (
+        DELETE FROM session_replay
+        WHERE website_id IN ('${umamiWebsite}', 'bade8f79-ae24-47d8-90b1-4974cd860861')
+          AND created_at < now() - interval '30 days'
+        RETURNING website_id, visit_id
+      )
+      DELETE FROM session_replay_saved s USING expired e
+      WHERE s.website_id = e.website_id AND s.visit_id = e.visit_id;
+      SQL
+    '';
+  };
 
   systemd.services.hermes-webui = {
     description = "Hermes WebUI for Hermex";
@@ -334,7 +391,7 @@ in
         access_log off;
       '';
       # The website overview includes the full analytics sidebar.
-      locations."= /".return = "302 /websites/9e544862-49ed-4ab9-abd0-61e976e2db73?date=30day";
+      locations."= /".return = "302 /websites/${umamiWebsite}?date=30day";
       locations."/".proxyPass = umamiBackend;
     };
 
@@ -376,38 +433,18 @@ in
       };
     };
 
-    # Only the tracker and its event endpoint leave the static release.
+    # Only the two scripts, public recorder settings and ingestion routes leave the static release.
     virtualHosts."amahi.dev" = {
       forceSSL = true;
       enableACME = true;
       root = "/srv/www/portfolio/current";
-      locations."= /stats/script.js" = {
-        proxyPass = "${umamiBackend}/script.js";
-        recommendedProxySettings = false;
-        extraConfig = ''
-          limit_except GET { deny all; }
-          proxy_pass_request_headers off;
-          proxy_pass_request_body off;
-          proxy_set_header Content-Length "";
-          access_log off;
-        '';
-      };
-      locations."= /stats/api/send" = {
-        proxyPass = "${umamiBackend}/api/send";
-        recommendedProxySettings = false;
-        extraConfig = ''
-          limit_except POST { deny all; }
-          client_max_body_size 64k;
-          proxy_pass_request_headers off;
-          proxy_set_header Content-Type $content_type;
-          proxy_set_header User-Agent $http_user_agent;
-          proxy_set_header X-Forwarded-For $remote_addr;
-          proxy_set_header X-Umami-Website-Id $http_x_umami_website_id;
-          proxy_set_header X-Umami-Hostname $host;
-          proxy_set_header X-Umami-Cache $http_x_umami_cache;
-          access_log off;
-        '';
-      };
+      locations."= /stats/script.js" = umamiRead "/script.js";
+      locations."= /stats/recorder.js" = umamiRead "/recorder.js";
+      locations."= /stats/api/websites/${umamiWebsite}/recorder" =
+        umamiRead "/api/websites/${umamiWebsite}/recorder";
+      locations."= /stats/api/send" = umamiCollect "/api/send" "64k";
+      # Umami splits replay uploads into chunks of at most 500,000 bytes.
+      locations."= /stats/api/record" = umamiCollect "/api/record" "512k";
       locations."/".tryFiles = "$uri $uri/ =404";
       # Pages and text files revalidate on every visit (cheap with ETags), so
       # a new release and its headers reach returning visitors at once.
