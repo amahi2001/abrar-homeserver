@@ -34,8 +34,8 @@ controlled cutover, verification, and rollback procedure.
 
 Nginx exposes only `GET /stats/script.js` and `POST /stats/api/send` on `amahi.dev`.
 [Open Umami](https://nix-server.tailcb7cdb.ts.net:9445/) over Tailscale to see
-the live Portfolio board for the last 30 days. If you recreate that board,
-update its ID in the Umami root redirect in `web.nix`.
+the `amahi.dev` overview for the last 30 days with the full reports sidebar.
+If you recreate the website, update its ID in the root redirect in `web.nix`.
 For SSH access, run `ssh -N -L 3010:127.0.0.1:3010 amahi@ssh.amahi.dev`
 and open `http://127.0.0.1:3010`.
 
