@@ -333,6 +333,8 @@ in
         deny all;
         access_log off;
       '';
+      # Default to the live Portfolio board across browsers.
+      locations."= /".return = "302 /boards/34472518-70b1-4a7e-9270-9e33ff6d0bc8?date=30day";
       locations."/".proxyPass = umamiBackend;
     };
 
