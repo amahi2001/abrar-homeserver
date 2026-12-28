@@ -16,6 +16,7 @@ controlled cutover, verification, and rollback procedure.
 | Hermes WebUI | Hermex login and chat | Tailscale HTTPS at `hermes.amahi.dev` |
 | 9Router | OpenAI-compatible gateway for Claude Mem and other clients | Public HTTPS at `https://router.amahi.dev/v1` with a 9Router bearer key |
 | Claude Mem | Persistent memory for Amahi's host Claude Code and Codex sessions | Token-authenticated worker on `127.0.0.1:37777` |
+| Umami | Portfolio analytics on PostgreSQL | Tracker and event collection on `amahi.dev`, dashboard on Tailscale HTTPS port 9445 |
 | Cockpit | Server administration | Tailscale `:9090` |
 | Nextcloud | File storage, sync, sharing, and WebDAV | Public HTTPS `cloud.amahi.dev` |
 | Vaultwarden | Password manager | Public HTTPS `vault.amahi.dev` |
@@ -28,6 +29,21 @@ controlled cutover, verification, and rollback procedure.
 | Samba + WSD | Read-only media and writable inbox shares | Home Wi-Fi and Tailscale `:445` |
 | Tailscale | Remote administration and exit-node routing | Tailnet |
 | XFCE + Bluetooth | Local recovery console | Starts only when requested |
+
+### Umami
+
+Nginx exposes only `GET /stats/script.js` and `POST /stats/api/send` on `amahi.dev`.
+Open [the dashboard](https://nix-server.tailcb7cdb.ts.net:9445/) over Tailscale.
+For SSH access, run `ssh -N -L 3010:127.0.0.1:3010 amahi@ssh.amahi.dev`
+and open `http://127.0.0.1:3010`.
+
+For a fresh install, create `/var/lib/umami` (root, 0755) and store a random
+32-byte hex secret in `app-secret` there (root, 0600) before rebuilding.
+Use the SSH tunnel to change the default admin password and register `amahi.dev`.
+Match the website ID in the portfolio's `Head.astro`. Create an empty root-owned
+`/var/lib/umami/ready` only after verifying the new login. Remove it before
+resetting the database. Preserve the secret and the `umami` PostgreSQL database
+when migrating.
 
 ### 9Router
 

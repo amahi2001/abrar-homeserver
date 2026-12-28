@@ -8,6 +8,8 @@
 let
   tailnetHost = "nix-server.tailcb7cdb.ts.net";
   mobilePort = 9444;
+  umamiPort = 9445;
+  umamiBackend = "http://127.0.0.1:${toString config.services.umami.settings.PORT}";
   webapp = {
     enabled = true;
     host = "127.0.0.1";
@@ -56,8 +58,22 @@ in
 
   # Hermes Mobile uses the gateway's Webapp and its existing sign-in providers.
   services.hermes-agent.settings.webapp = webapp;
-  networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ mobilePort ];
+  networking.firewall.interfaces.tailscale0.allowedTCPPorts = [
+    mobilePort
+    umamiPort
+  ];
   systemd.tmpfiles.rules = [ "d /var/lib/hermes-webapp 0755 root root -" ];
+
+  services.umami = {
+    enable = true;
+    settings = {
+      PORT = 3010;
+      APP_SECRET_FILE = "/var/lib/umami/app-secret";
+      PRIVATE_MODE = true;
+      DISABLE_TELEMETRY = true;
+    };
+  };
+  systemd.services.umami.after = [ "postgresql-setup.service" ];
 
   systemd.services.hermes-webui = {
     description = "Hermes WebUI for Hermex";
@@ -303,6 +319,23 @@ in
         '';
       };
     };
+    virtualHosts.umami = {
+      serverName = tailnetHost;
+      listen = map (addr: addr // { port = umamiPort; }) tailnetListen;
+      onlySSL = true;
+      inherit (config.services.nginx.virtualHosts.${tailnetHost}) sslCertificate sslCertificateKey;
+      extraConfig = ''
+        if ($host != ${tailnetHost}) { return 421; }
+        # Keep first login on loopback until the default password is replaced.
+        if (!-f /var/lib/umami/ready) { return 503; }
+        allow 100.64.0.0/10;
+        allow fd7a:115c:a1e0::/48;
+        deny all;
+        access_log off;
+      '';
+      locations."/".proxyPass = umamiBackend;
+    };
+
     virtualHosts.${tailnetHost} = {
       default = legacyTransmissionHost != null;
       serverAliases = lib.optional (legacyTransmissionHost != null) legacyTransmissionHost;
@@ -341,12 +374,38 @@ in
       };
     };
 
-    # The public portfolio serves only a validated static release. Private
-    # applications keep their own listeners and access policies.
+    # Only the tracker and its event endpoint leave the static release.
     virtualHosts."amahi.dev" = {
       forceSSL = true;
       enableACME = true;
       root = "/srv/www/portfolio/current";
+      locations."= /stats/script.js" = {
+        proxyPass = "${umamiBackend}/script.js";
+        recommendedProxySettings = false;
+        extraConfig = ''
+          limit_except GET { deny all; }
+          proxy_pass_request_headers off;
+          proxy_pass_request_body off;
+          proxy_set_header Content-Length "";
+          access_log off;
+        '';
+      };
+      locations."= /stats/api/send" = {
+        proxyPass = "${umamiBackend}/api/send";
+        recommendedProxySettings = false;
+        extraConfig = ''
+          limit_except POST { deny all; }
+          client_max_body_size 64k;
+          proxy_pass_request_headers off;
+          proxy_set_header Content-Type $content_type;
+          proxy_set_header User-Agent $http_user_agent;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_set_header X-Umami-Website-Id $http_x_umami_website_id;
+          proxy_set_header X-Umami-Hostname $host;
+          proxy_set_header X-Umami-Cache $http_x_umami_cache;
+          access_log off;
+        '';
+      };
       locations."/".tryFiles = "$uri $uri/ =404";
       # Pages and text files revalidate on every visit (cheap with ETags), so
       # a new release and its headers reach returning visitors at once.
