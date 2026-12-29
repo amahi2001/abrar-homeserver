@@ -52,6 +52,8 @@ loaded native decoder version and compression round trip checked directly.
 
 | Component | Schedule, Eastern time | Validation and recovery |
 | --- | --- | --- |
+| NixOS and Linux kernel | Daily 01:05–01:20 | Refresh only the stable and small NixOS inputs with the full system deployment safeguards |
+| Pending kernel reboot | 02:10–04:40 every 30 minutes | Verify the boot target, check health and idle clients twice, respect shutdown inhibitors |
 | System and flake inputs | Sunday 03:00–03:15 | Full flake tests and system build; service, DNS and application health; generation and application-state recovery |
 | Codex CLI | Daily 04:30–04:45 | Full build and tests, core service checks, deployed CLI verification, and idle remote-server refresh every five minutes |
 | Hermes | Sunday 05:00–05:15 | Latest stable release, idle gateway gate, package/runtime version and backend health |
@@ -152,9 +154,21 @@ local journal and filesystem records, not external notifications. Review the
 failed job's journal and retained transaction before attempting a manual restore.
 Do not restore databases while their applications are writing.
 
-Reboots are not initiated during service rollout. A kernel change leaves a
-`reboot-required` marker in the maintenance state directory; reboot during an idle
-maintenance window after checking service health.
+`nixos-os-update.service` follows the release pinned in `flake.nix`, including
+its default kernel and matching modules. It can run independently of application
+release lookups. A busy proxy leaves `waiting-for-os` for the half-hour retry.
+Use `sudo systemctl start nixos-os-update.service` to run the same job manually.
+Preserve `system.stateVersion` across release migrations.
+
+The updater records a kernel change in `/var/lib/nixos-updates/reboot-required`.
+Only `nixos-kernel-reboot.timer` requests the restart. It never catches up a
+missed window during the day. It checks the booted kernel, marker, active and
+default generations, GRUB entry, service health and Tailscale. It defers during
+maintenance, SSH or local sessions, open Samba files, active web transfers,
+development work, busy Codex or Hermes sessions, or active GitHub runners.
+An open SSH tunnel also defers reboot. The host must be up for at least 30 minutes.
+Inspect deferrals with `journalctl -u nixos-kernel-reboot.service`. The next
+check clears the marker once the intended kernel is running.
 
 ## External limits
 
