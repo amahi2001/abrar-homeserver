@@ -13,11 +13,9 @@
     "vm.dirty_bytes" = 256 * 1024 * 1024;
   };
 
-  services.journald = {
-    storage = "persistent";
-    extraConfig = ''
-      SyncIntervalSec=30s
-    '';
+  services.journald.settings.Journal = {
+    Storage = "persistent";
+    SyncIntervalSec = "30s";
   };
 
   services.sysstat = {

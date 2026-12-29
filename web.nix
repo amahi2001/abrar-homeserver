@@ -221,7 +221,6 @@ in
     defaults = {
       email = "buildfleet@proton.me";
       group = "nginx";
-      dnsPropagationCheck = true;
     };
     certs."amahi.dev" = {
       extraDomainNames = [ "www.amahi.dev" ];
@@ -249,7 +248,6 @@ in
       credentialFiles = {
         "DUCKDNS_TOKEN_FILE" = "/var/lib/secrets/duckdns-token-value";
       };
-      dnsPropagationCheck = true;
       reloadServices = [ "nginx" ];
       webroot = null;
     };
@@ -259,7 +257,6 @@ in
       credentialFiles = {
         "DUCKDNS_TOKEN_FILE" = "/var/lib/secrets/duckdns-token-value";
       };
-      dnsPropagationCheck = true;
       reloadServices = [ "nginx" ];
       webroot = null;
     };

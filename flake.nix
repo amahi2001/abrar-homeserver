@@ -2,9 +2,11 @@
   description = "BuildFleet NixOS Configuration";
 
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
+    # Jellyfin 12 changes its database and plugin API. Migrate the media library separately.
+    media-nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
     # Supplies stable security fixes before the full channel advances.
-    security-nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05-small";
+    security-nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11-small";
     # Warden's strict npm engine requires the 22.23.x line.
     warden-nixpkgs.url = "github:NixOS/nixpkgs/69467f449339164b3f036b1dfa27b1b0c5e38925";
     hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.3";
@@ -25,6 +27,7 @@
       self,
       nixpkgs,
       security-nixpkgs,
+      media-nixpkgs,
       warden-nixpkgs,
       hermes-agent,
       cloakbrowser,
@@ -43,6 +46,7 @@
         system = "x86_64-linux";
         specialArgs = {
           inherit cloakbrowser caveman;
+          mediaPackages = media-nixpkgs.legacyPackages.${system};
           securityPackages = security-nixpkgs.legacyPackages.${system};
           wardenNode = warden-nixpkgs.legacyPackages.${system}.nodejs_22;
           codexCli = codex-cli;

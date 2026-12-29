@@ -6,6 +6,7 @@
   cloakbrowser,
   codexCli,
   runtimePackages,
+  mediaPackages,
   ...
 }:
 let
@@ -14,6 +15,7 @@ let
   packageSets = [
     pkgs
     runtimePackages
+    mediaPackages
     hermesAgent.inputs.nixpkgs.legacyPackages.${system}
     cloakbrowser.inputs.nixpkgs.legacyPackages.${system}
     codexCli.inputs.nixpkgs.legacyPackages.${system}

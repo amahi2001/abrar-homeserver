@@ -1,6 +1,7 @@
 # Private file services: Nextcloud, VPN-isolated Transmission, and LAN/Tailscale SMB shares.
 {
   config,
+  mediaPackages,
   pkgs,
   lib,
   ...
@@ -424,11 +425,7 @@ in
       "pm.max_requests" = 500;
       "pm.status_path" = "/status";
     };
-    config = {
-      dbtype = "pgsql";
-      adminuser = "buildfleet";
-      adminpassFile = "/var/lib/secrets/nextcloud-admin-password";
-    };
+    config.dbtype = "pgsql";
     settings = {
       overwriteprotocol = "https";
       "overwrite.cli.url" = "https://cloud.amahi.dev";
@@ -449,13 +446,13 @@ in
     # segment response is still reading its output. Pin the upstream job-locking
     # fix and atomically publish completed HLS files until both are in a stable
     # release.
-    package = pkgs.jellyfin.overrideAttrs (old: {
+    package = mediaPackages.jellyfin.overrideAttrs (old: {
       patches = (old.patches or [ ]) ++ [
-        (pkgs.fetchurl {
+        (mediaPackages.fetchurl {
           url = "https://github.com/jellyfin/jellyfin/commit/e2586eed9b04d501cd5805711cb6ad5553c1816b.patch";
           hash = "sha256-Nmhwg9Hlja5mHlkRqYHACSuZJlGdlIVlC9xa+6RCN1E=";
         })
-        (pkgs.writeText "jellyfin-hls-atomic-segments.patch" ''
+        (mediaPackages.writeText "jellyfin-hls-atomic-segments.patch" ''
           diff --git a/Jellyfin.Api/Controllers/DynamicHlsController.cs b/Jellyfin.Api/Controllers/DynamicHlsController.cs
           --- a/Jellyfin.Api/Controllers/DynamicHlsController.cs
           +++ b/Jellyfin.Api/Controllers/DynamicHlsController.cs
@@ -471,7 +468,7 @@ in
                    if (string.Equals(segmentContainer, "ts", StringComparison.OrdinalIgnoreCase))
                    {
         '')
-        (pkgs.writeText "jellyfin-direct-play-error-reencode.patch" ''
+        (mediaPackages.writeText "jellyfin-direct-play-error-reencode.patch" ''
           diff --git a/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs b/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs
           --- a/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs
           +++ b/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs
@@ -498,7 +495,7 @@ in
                        {
                            return false;
         '')
-        (pkgs.writeText "jellyfin-mulan-androidtv-transcode.patch" ''
+        (mediaPackages.writeText "jellyfin-mulan-androidtv-transcode.patch" ''
           diff --git a/Jellyfin.Api/Helpers/MediaInfoHelper.cs b/Jellyfin.Api/Helpers/MediaInfoHelper.cs
           --- a/Jellyfin.Api/Helpers/MediaInfoHelper.cs
           +++ b/Jellyfin.Api/Helpers/MediaInfoHelper.cs
