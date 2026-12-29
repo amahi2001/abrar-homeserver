@@ -7,6 +7,16 @@
 }:
 
 let
+  nextcloudData = "/srv/data/nextcloud/data";
+  nextcloudStorage = {
+    bindsTo = [ "srv-data-nextcloud-data.mount" ];
+    after = [ "srv-data-nextcloud-data.mount" ];
+    unitConfig = {
+      AssertPathIsMountPoint = nextcloudData;
+      AssertPathExists = "${nextcloudData}/.ncdata";
+    };
+  };
+
   vpnContainerUpdate = pkgs.writeShellApplication {
     name = "vpn-container-update";
     runtimeInputs = with pkgs; [
@@ -368,6 +378,26 @@ in
     };
   };
 
+  # Keep the existing data path and DB storage IDs. A missing SSD must stop
+  # Nextcloud without preventing the rest of the host from booting.
+  systemd.mounts = [
+    {
+      what = "/srv/storage/nextcloud/data";
+      where = nextcloudData;
+      type = "none";
+      options = "bind,nodev,nosuid,noexec";
+      bindsTo = [ "srv-storage.mount" ];
+      after = [ "srv-storage.mount" ];
+    }
+  ];
+  systemd.services.nextcloud-setup = nextcloudStorage;
+  systemd.services.nextcloud-update-db = nextcloudStorage;
+  systemd.services.phpfpm-nextcloud = nextcloudStorage;
+  systemd.services.nextcloud-cron = nextcloudStorage // {
+    # Quiescing cron must also stop child processes before a state snapshot.
+    serviceConfig.KillMode = lib.mkForce "control-group";
+  };
+
   # Google Drive-like UI, desktop/mobile sync, sharing, and WebDAV. The
   # dedicated Nginx/ACME virtual host supplies HTTPS at the root URL.
   services.nextcloud = {
@@ -401,11 +431,9 @@ in
       overwriteprotocol = "https";
       "overwrite.cli.url" = "https://cloud.amahi.dev";
       default_phone_region = "US";
+      maintenance_window_start = 12; # UTC, four hours for non-urgent daily jobs
     };
   };
-
-  # Quiescing cron must also stop child processes before a state snapshot.
-  systemd.services.nextcloud-cron.serviceConfig.KillMode = lib.mkForce "control-group";
 
   # Media server for LAN and Tailscale clients; Nginx also publishes it over
   # public HTTPS without opening Jellyfin's HTTP port to the Internet.
