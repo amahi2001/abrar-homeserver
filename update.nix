@@ -197,9 +197,28 @@ in
       UMask = "0077";
     };
   };
+  # The native daemon can outlive the starter. Keep routine probes in a
+  # separate cgroup so systemd never restarts a unit containing live sessions.
+  systemd.services.codex-remote-control-check = {
+    description = "Check Codex Remote Control and request recovery if disconnected";
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    environment.HOME = "/home/amahi";
+    serviceConfig = {
+      Type = "oneshot";
+      User = "amahi";
+      Group = "users";
+      WorkingDirectory = "/home/amahi";
+      ExecCondition = "${pkgs.bash}/bin/bash -c 'if ${codexRefreshPython}/bin/python -P ${./scripts}/codex-remote-control.py --check; then exit 1; fi'";
+      ExecStart = "+${pkgs.systemd}/bin/systemctl start codex-remote-control.service";
+      TimeoutStartSec = "3min";
+      UMask = "0077";
+    };
+  };
   systemd.timers.codex-remote-control = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
+      Unit = "codex-remote-control-check.service";
       OnBootSec = "30s";
       OnUnitInactiveSec = "30s";
       AccuracySec = "1s";

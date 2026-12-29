@@ -71,6 +71,7 @@
             ''
               export PYTHONDONTWRITEBYTECODE=1
               python -m unittest discover -s ${./skills/media-queue}/tests -p 'test_*.py'
+              python -m unittest discover -s ${./skills/media-cleanup}/tests -p 'test_*.py'
               touch "$out"
             '';
         maintenance =

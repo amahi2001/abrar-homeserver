@@ -2,6 +2,7 @@
 """Safely remove Transmission jobs and clean up organized media."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -22,8 +23,9 @@ class CleanupError(RuntimeError):
     pass
 
 
-MANUAL_ROOT = Path("/srv/data/media/library/manual")
-INCOMPLETE_ROOT = Path("/srv/data/media/incomplete")
+MEDIA_ROOT = Path("/srv/data/media")
+MANUAL_ROOT = MEDIA_ROOT / "library/manual"
+INCOMPLETE_ROOT = MEDIA_ROOT / "incomplete"
 LIBRARY_ROOTS = {
     "tv": Path("/srv/data/media/library/tv"),
     "movie": Path("/srv/data/media/library/movies"),
@@ -146,8 +148,11 @@ def source_path(torrent, *, require_exists=True):
         relative = container_dir.relative_to(CONTAINER_ROOT)
     except ValueError as error:
         raise CleanupError("Torrent download directory is outside /downloads.") from error
-    source = (Path("/srv/data/media") / Path(*relative.parts) / torrent["name"]).resolve()
-    if not source.is_relative_to(MANUAL_ROOT):
+    name = torrent.get("name")
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise CleanupError("Unsafe Transmission payload name.")
+    source = MEDIA_ROOT / Path(*relative.parts) / name
+    if source.resolve() != source or not source.is_relative_to(MANUAL_ROOT) or source == MANUAL_ROOT:
         raise CleanupError("Torrent payload is outside the completed manual library.")
     if require_exists and not source.exists():
         raise CleanupError("Torrent payload is missing from the completed manual library.")
@@ -210,6 +215,8 @@ def path_target(path):
     if not raw_path.is_absolute() or raw_path.is_symlink():
         raise CleanupError("Use an existing, non-symlinked absolute managed-media path.")
     resolved = raw_path.resolve()
+    if resolved != raw_path:
+        raise CleanupError("Refusing a redirected managed-media path.")
     if not resolved.exists():
         raise CleanupError(f"Managed-media path does not exist: {resolved}")
     for kind, root in LIBRARY_ROOTS.items():
@@ -221,9 +228,53 @@ def path_target(path):
     raise CleanupError("Managed-media path is outside an allowed cleanup root.")
 
 
+def payload_paths(torrent):
+    source = source_path(torrent, require_exists=False)
+    for base in (source, INCOMPLETE_ROOT / source.name):
+        yield base
+        yield base.with_name(base.name + ".part")
+
+
+def allocated_bytes(files):
+    stats = [path.stat() for path in files]
+    return sum({(s.st_dev, s.st_ino): s.st_blocks * 512 for s in stats}.values())
+
+
+def show_leftovers():
+    """Only identify candidates. An absent torrent never authorizes deletion."""
+    owned = {p for torrent in transmission_torrents() for p in payload_paths(torrent)}
+    count = 0
+    for root in (INCOMPLETE_ROOT, MANUAL_ROOT):
+        for path in sorted(root.iterdir()):
+            if any(payload.is_relative_to(path) for payload in owned):
+                continue
+            files = regular_files(path)
+            print(f"Review {path} ({len(files)} files, {readable_size(allocated_bytes(files))} allocated)")
+            count += 1
+    print(f"{count} payload(s) without a matching job. No changes made.")
+
+
+def require_all_links(paths):
+    stats = {path: path.stat() for path in paths}
+    counts = Counter((s.st_dev, s.st_ino) for s in stats.values())
+    for path, s in stats.items():
+        if counts[s.st_dev, s.st_ino] != s.st_nlink:
+            raise CleanupError(f"Unplanned hard links for {path}. Inspect all copies before deleting.")
+
+
+def require_writable(paths):
+    for path in paths:
+        if os.statvfs(path.parent).f_flag & os.ST_RDONLY:
+            raise CleanupError(f"Read-only media path: {path.parent}. Check the service allowlist.")
+
+
 def path_snapshot(paths):
     targets = [path_target(path) for path in paths]
     resolved_paths = [target["path"] for target in targets]
+    for torrent in transmission_torrents():
+        for payload in payload_paths(torrent):
+            if any(p.is_relative_to(payload) or payload.is_relative_to(p) for p in resolved_paths):
+                raise CleanupError(f"Path belongs to Transmission job {torrent['id']}. Use a job plan.")
     if len(set(resolved_paths)) != len(resolved_paths):
         raise CleanupError("Each managed-media path may be planned only once.")
     if any(
@@ -232,7 +283,7 @@ def path_snapshot(paths):
         for right in resolved_paths
     ):
         raise CleanupError("Do not plan both a managed-media path and one of its children.")
-    return {
+    snapshot = {
         "targets": [
             {
                 "kind": target["kind"],
@@ -252,6 +303,8 @@ def path_snapshot(paths):
             for target in targets
         ]
     }
+    require_all_links(Path(f["path"]) for t in snapshot["targets"] for f in t["files"])
+    return snapshot
 
 
 def plan_snapshot(torrent, mode):
@@ -277,6 +330,10 @@ def validate_cleanup_plan(torrent, mode, snapshot):
     complete = torrent.get("left_until_done") == 0
     if mode in {"archive", "purge", "delete"} and not complete:
         raise CleanupError("Archive, purge, and permanent deletion are blocked until the torrent is fully downloaded.")
+    if mode == "delete":
+        require_all_links(
+            Path(entry["path"]) for item in snapshot["files"] for entry in [item, *item["links"]]
+        )
     if mode == "archive":
         if not snapshot["files"]:
             raise CleanupError("Archive requires at least one regular payload file.")
@@ -364,9 +421,9 @@ def create_path_delete_plan(paths):
     }
     save_private_json(PLAN_FILE, plan)
     files = [file for target in snapshot["targets"] for file in target["files"]]
-    unique = {(item["device"], item["inode"]): item["size"] for item in files}
+    allocated = allocated_bytes(Path(item["path"]) for item in files)
     print(f"Permanent deletion plan for {len(snapshot['targets'])} managed-media path(s)")
-    print(f"Files: {len(files)}; releasable bytes: {readable_size(sum(unique.values()))}")
+    print(f"Files: {len(files)}; allocated: {readable_size(allocated)}")
     for target in snapshot["targets"]:
         print(f"  DELETE {target['path']}")
     print(f"Plan expires in 30 minutes. Apply only after user confirmation: media-cleanup apply {token} --confirm")
@@ -584,6 +641,7 @@ def delete_permanently(torrent, snapshot):
         })
         for kind in LIBRARY_ROOTS
     }
+    require_writable([source, *(p for paths in library_paths.values() for p in paths)])
     started = set()
     record_ids = {}
     try:
@@ -592,12 +650,20 @@ def delete_permanently(torrent, snapshot):
                 ensure_manager(kind, started)
                 record_ids[kind] = records_for_paths(kind, paths)
 
+        current = find_torrent(str(torrent["id"]))
+        if plan_snapshot(current, "delete") != snapshot:
+            raise CleanupError("Torrent changed during manager startup. Create a new plan.")
+        validate_cleanup_plan(current, "delete", snapshot)
         stop_torrent(torrent["id"])
         delete_manual_source(source)
         for kind, paths in library_paths.items():
             for path in paths:
                 delete_library_path(kind, path)
         remove_torrent(torrent["id"])
+        if any(t.get("hash_string") == snapshot["hash"] for t in transmission_torrents()):
+            raise CleanupError("Transmission still lists the removed job. Inspect before retrying.")
+        if source.exists() or any(p.exists() for paths in library_paths.values() for p in paths):
+            raise CleanupError("A planned media path remains. Inspect before retrying.")
         for kind, ids in record_ids.items():
             for record_id in ids:
                 body = {
@@ -623,6 +689,7 @@ def apply_path_delete(plan):
     if digest(current) != plan.get("digest"):
         raise CleanupError("Managed-media paths changed after planning. Inspect and create a new deletion plan.")
     targets = current["targets"]
+    require_writable(map(Path, planned_paths))
     library_paths = {
         kind: [Path(target["path"]) for target in targets if target["kind"] == kind]
         for kind in LIBRARY_ROOTS
@@ -634,8 +701,12 @@ def apply_path_delete(plan):
             if paths:
                 ensure_manager(kind, started)
                 record_ids[kind] = records_for_paths(kind, paths)
+        if record_ids and path_snapshot(planned_paths) != current:
+            raise CleanupError("Media changed during manager startup. Create a new plan.")
         for target in targets:
             delete_managed_path(Path(target["path"]), Path(target["root"]))
+        if any(Path(path).exists() for path in planned_paths):
+            raise CleanupError("A planned media path remains. Inspect before retrying.")
         for kind, ids in record_ids.items():
             for record_id in ids:
                 body = {
@@ -692,7 +763,11 @@ def apply_plan(token):
     if mode == "remove-job":
         stop_and_remove(torrent["id"])
         result = "Transmission job removed; payload left on disk."
+        for path in payload_paths(torrent):
+            if path.exists():
+                result += f"\nRetained {path}. Review with media-cleanup leftovers before planning deletion."
     elif mode == "archive":
+        require_writable([Path(snapshot["source"])])
         stop_and_remove(torrent["id"])
         delete_manual_source(Path(snapshot["source"]))
         result = "Transmission job and verified manual source removed; Jellyfin library retained."
@@ -804,6 +879,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("list", help="list current Transmission media")
+    subparsers.add_parser("leftovers", help="review manual and incomplete payloads without a job")
     plan = subparsers.add_parser("plan", help="create a guarded cleanup plan")
     plan.add_argument("reference", help="Transmission ID or torrent hash prefix")
     plan.add_argument(
@@ -830,6 +906,8 @@ def main():
     args = parse_args()
     if args.command == "list":
         show_list()
+    elif args.command == "leftovers":
+        show_leftovers()
     elif args.command == "plan":
         create_plan(args.reference, args.mode)
     elif args.command == "plan-path":

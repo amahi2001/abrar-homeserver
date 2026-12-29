@@ -17,6 +17,10 @@ from execution.
   after the user confirms the generated plan token; it cannot be recovered.
 - `remove-job`: stop and remove the Transmission entry. Leave every payload
   file on disk. This does not free space or remove anything from Jellyfin.
+  If deletion was requested for an incomplete download, explain this first.
+  Once the job removal is confirmed and verified, inspect `sudo media-cleanup
+  leftovers` and offer a separate `plan-path` for its exact retained payload.
+  Never report job removal as a completed file deletion.
 - `archive`: stop seeding and remove the manual Transmission payload only
   after every regular payload file is verified as a hard link in the organized
   Jellyfin library. Keep the organized TV/movie files. This usually frees
@@ -37,7 +41,8 @@ incomplete downloads.
    ratio, and published-file count. Ask the user to choose an ID; use the
    permanent-delete default unless they explicitly choose another mode.
 
-2. Create a read-only plan for the chosen ID. Omit `--mode` for the default
+2. Plan and confirm one job at a time. A new plan replaces the pending token.
+   Create a read-only plan for the chosen ID. Omit `--mode` for the default
    permanent deletion:
 
    ```bash
@@ -63,6 +68,12 @@ incomplete downloads.
    Cancel an abandoned plan with `sudo media-cleanup cancel`.
 
 ## Paths without a Transmission job
+
+Run `sudo media-cleanup leftovers` to review unmatched manual and incomplete
+payloads, including sparse partial files. Check for a related retained download
+after deleting a title. A name match alone never authorizes deletion.
+Path plans reject active jobs and unplanned hard links. Inspect the other links
+and present every requested path together for fresh confirmation.
 
 For an exact library, manual, or incomplete path that has no active
 Transmission job, create the same guarded permanent-deletion plan with:
@@ -105,6 +116,8 @@ improvise filesystem moves.
 - Do not cleanup a different ID because the selected torrent disappeared.
 - Do not bypass hard-link verification when archive is rejected.
 - Do not disable the Gluetun/Transmission network isolation while cleaning.
+- Never remount the host or gateway. Report a read-only path and check the
+  gateway's media allowlist if the operation cannot proceed.
 - Do not promise reclaimed capacity from archive; only a confirmed permanent
   deletion can release the final hard link.
 

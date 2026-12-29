@@ -394,9 +394,12 @@ in
   systemd.services.hermes-agent.serviceConfig.NoNewPrivileges = lib.mkForce false;
   systemd.services.hermes-agent.serviceConfig.ExecStart = lib.mkForce hermesGateway;
   systemd.services.hermes-agent.serviceConfig.EnvironmentFile = [ "-/var/lib/hermes-webapp/portal.env" ];
-  # Permit sidecars in organized libraries without remounting the gateway root.
+  # Sidecars and confirmed media-cleanup operations need only these media
+  # directories. Keep the rest of the gateway's filesystem read-only.
   systemd.services.hermes-agent.serviceConfig.ReadWritePaths = lib.mkAfter [
     "/var/lib/media-queue"
+    "/srv/data/media/library/manual"
+    "/srv/data/media/incomplete"
     "/srv/data/media/library/movies"
     "/srv/data/media/library/tv"
   ];

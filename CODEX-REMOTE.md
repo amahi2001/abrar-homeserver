@@ -9,14 +9,16 @@ The service uses the supported `codex remote-control start --json` command from
 the installed CLI. Codex retains ownership of its daemon packages and settings;
 NixOS supplies boot startup and recovery. `KillMode=process` prevents systemd
 from killing Codex's detached daemon when the start command finishes. Repeated
-checks reuse the running daemon and preserve active work when Remote Control is
-already enabled. Re-enabling a disabled daemon can restart it.
+checks run under `codex-remote-control-check.service` in a separate cgroup.
+The probe reads the control socket as `amahi`. Only a failed probe requests
+the original starter, which checks again and enables an existing daemon in
+place when possible. A connected daemon and its active work are left alone.
 
 Inspect the service and timer:
 
 ```bash
 systemctl status codex-remote-control.timer
-journalctl -u codex-remote-control -n 20
+journalctl -u codex-remote-control-check -u codex-remote-control -n 20
 codex app-server daemon version
 ```
 
