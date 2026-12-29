@@ -381,6 +381,17 @@ in
     fastcgiTimeout = 3600;
     database.createLocally = true;
     configureRedis = true;
+    # Keep a few workers warm for the minute-by-minute health checks and DAV.
+    # Defining poolSettings replaces the module's defaults, including recycling.
+    poolSettings = {
+      pm = "dynamic";
+      "pm.start_servers" = 3;
+      "pm.min_spare_servers" = 2;
+      "pm.max_spare_servers" = 4;
+      "pm.max_children" = 24;
+      "pm.max_requests" = 500;
+      "pm.status_path" = "/status";
+    };
     config = {
       dbtype = "pgsql";
       adminuser = "buildfleet";

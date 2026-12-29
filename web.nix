@@ -425,6 +425,8 @@ in
     virtualHosts."buildfleet.duckdns.org" = {
       enableACME = true;
       forceSSL = true;
+      # Reject unrelated PocketBase requests before redirecting to Nextcloud.
+      locations."^~ /pb/api/collections/".return = 404;
       locations."~ ^/vault(?:/([^\\r\\n]*))?$" = {
         extraConfig = "return 308 https://vault.amahi.dev/$1$is_args$args;";
       };
@@ -491,6 +493,7 @@ in
     virtualHosts."cloud.amahi.dev" = {
       enableACME = true;
       forceSSL = true;
+      locations."^~ /pb/api/collections/".return = 404;
     };
 
     virtualHosts."vault.amahi.dev" = {
