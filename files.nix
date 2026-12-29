@@ -35,6 +35,8 @@ let
     runtimeInputs = [
       pkgs.docker
       pkgs.python3
+      pkgs.systemd
+      mediaLibrary
     ];
     text = ''
       exec ${pkgs.python3}/bin/python -P ${./skills/media-queue/scripts/media_queue.py} "$@"
@@ -123,7 +125,7 @@ let
       mediaLibrary
     ];
     text = ''
-      exec ${pkgs.python3}/bin/python -P ${./skills/media-cleanup/scripts/media_cleanup.py} "$@"
+      exec ${pkgs.util-linux}/bin/flock -w 120 /var/lib/media-queue/library.lock ${pkgs.python3}/bin/python -P ${./skills/media-cleanup/scripts/media_cleanup.py} "$@"
     '';
   };
 
@@ -358,7 +360,7 @@ in
     requires = [ "docker-transmission-vpn.service" ];
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = "${mediaOrganizer}/bin/media-organizer run";
+      ExecStart = "${pkgs.util-linux}/bin/flock -w 120 /var/lib/media-queue/library.lock ${mediaOrganizer}/bin/media-organizer run";
       UMask = "0077";
       Nice = 10;
       IOSchedulingClass = "idle";

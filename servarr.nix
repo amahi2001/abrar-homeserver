@@ -35,6 +35,16 @@
       server = {
         bindaddress = "0.0.0.0";
         port = 9696;
+        # Loopback is implicit. Transmission uses the Docker bridge as Host.
+        allowedhosts = lib.concatStringsSep "," [
+          "172.17.0.1"
+          "100.91.234.17"
+          "[fd7a:115c:a1e0::3601:eaab]"
+          "nix-server"
+          "nix-server.tailcb7cdb.ts.net"
+          "buildfleet-server"
+          "buildfleet-server.tailcb7cdb.ts.net"
+        ];
       };
     };
   };
@@ -101,7 +111,7 @@
     fi
   '';
 
-  # Hermes starts these only for an explicit library-management request. They
+  # Hermes and scheduled indexer syncs temporarily start the managers. They
   # retain their configuration but do not consume memory or poll indexers when
   # the server is otherwise idle.
   systemd.services.sonarr.wantedBy = lib.mkForce [ ];
@@ -110,6 +120,26 @@
   systemd.services.radarr.environment.DOTNET_GCConserveMemory = "5";
   # Prowlarr stays online for Hermes search; tune only its managed heap.
   systemd.services.prowlarr.environment.DOTNET_GCConserveMemory = "5";
+
+  # A successful manual sync resets Prowlarr's six-hour schedule. Finish
+  # before the native task would try to contact the sleeping applications.
+  systemd.services.prowlarr-sync = {
+    description = "Synchronize Prowlarr indexers with on-demand media managers";
+    after = [ "prowlarr.service" ];
+    requires = [ "prowlarr.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      UMask = "0077";
+      ExecStart = "${pkgs.util-linux}/bin/flock -w 60 /run/lock/host-deployment.lock ${pkgs.util-linux}/bin/flock -w 120 /var/lib/media-queue/library.lock /run/current-system/sw/bin/media-queue sync-indexers";
+    };
+  };
+  systemd.timers.prowlarr-sync = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnActiveSec = "5min";
+      OnUnitActiveSec = "5h45min";
+    };
+  };
 
   # Transmission creates one completed-download directory per Servarr
   # category. They must be writable by transmission and readable/writable by

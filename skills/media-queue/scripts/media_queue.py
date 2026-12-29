@@ -9,6 +9,8 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -69,11 +71,44 @@ def api_get(path, query=None):
         # namespace; this is private Docker bridge traffic, not a LAN service.
         "Host": PROWLARR_DOCKER_GATEWAY,
     })
+    return api_request(request)
+
+
+def api_request(request):
     try:
         with urlopen(request, timeout=45) as response:
             return json.load(response)
     except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
-        raise QueueError("Prowlarr search is unavailable.") from error
+        raise QueueError("Prowlarr API is unavailable.") from error
+
+
+def sync_indexers():
+    tasks = [t for t in api_get("/system/task") if t["taskName"] == "ApplicationIndexerSync"]
+    if len(tasks) != 1 or tasks[0]["interval"] != 360:
+        raise QueueError("Check the Prowlarr sync schedule before waking the managers.")
+    due = datetime.fromisoformat(tasks[0]["nextExecution"]).timestamp()
+    if due - time.time() > 350 * 60:
+        print("Prowlarr recently synchronized. No managers started.")
+        return
+    with ExitStack() as cleanup:
+        for name in ("sonarr", "radarr"):
+            state = command(["systemctl", "show", "-p", "ActiveState", "--value", name], quiet=True)
+            if state == "inactive":
+                cleanup.callback(command, ["media-library", "stop", name])
+                command(["media-library", "start", name])
+            elif state != "active":
+                raise QueueError(f"{name} is not ready for indexer sync.")
+        request = Request(f"{PROWLARR_API}/command", headers={
+            "X-Api-Key": prowlarr_key(), "Content-Type": "application/json",
+        }, data=b'{"name":"ApplicationIndexerSync"}')
+        task = api_request(request)
+        deadline = time.monotonic() + 240
+        while task["status"] in ("queued", "started") and time.monotonic() < deadline:
+            time.sleep(2)
+            task = api_get(f"/command/{task['id']}")
+        if task["status"] != "completed":
+            raise QueueError("Prowlarr indexer sync did not complete.")
+        print("Prowlarr indexer sync completed.")
 
 
 def network_guardrails():
@@ -518,6 +553,7 @@ def parse_args():
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("health", help="verify VPN and Transmission isolation")
     subparsers.add_parser("status", help="show the Transmission queue")
+    subparsers.add_parser("sync-indexers", help="run scheduled Prowlarr sync with sleeping managers")
     search = subparsers.add_parser("search", help="search configured Prowlarr indexers")
     search.add_argument("query")
     search.add_argument("--limit", type=int, default=10)
@@ -543,6 +579,8 @@ def main():
     if args.command == "health":
         network_guardrails()
         print("VPN guardrails passed: Gluetun healthy, kill switch active, Transmission isolated.")
+    elif args.command == "sync-indexers":
+        sync_indexers()
     elif args.command == "status":
         network_guardrails()
         print(command(TRANSMISSION + ["--list"]), end="")
