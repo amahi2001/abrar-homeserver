@@ -2,7 +2,6 @@
 """Check real patched library versions and small, offline public API operations."""
 
 import ctypes as c
-import hashlib
 from pathlib import Path
 import sys
 
@@ -61,9 +60,11 @@ elif kind == "openssl":
     assert crypto.OpenSSL_version(0).decode().split()[1] == version
     crypto.SHA256.argtypes = [c.c_void_p, c.c_size_t, c.c_void_p]
     digest = c.create_string_buffer(32)
-    payload = b"OpenSSL security API check"
+    # Importing hashlib can load Python's libcrypto before the candidate libssl.
+    # Use the standard SHA-256 test vector so this process only loads the candidate.
+    payload = b"abc"
     crypto.SHA256(payload, len(payload), digest)
-    assert digest.raw == hashlib.sha256(payload).digest()
+    assert digest.raw == bytes.fromhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     ssl = load("libssl.so.3")
     ssl.TLS_method.restype = c.c_void_p
     ssl.SSL_CTX_new.argtypes = [c.c_void_p]
