@@ -297,11 +297,11 @@ class McpUpdateTests(unittest.TestCase):
     def test_resume_waits_for_gateway_to_be_ready_to_serve(self):
         with patch.object(updater, "run"), patch.object(updater.time, "sleep") as wait, \
                 patch.object(updater, "status", side_effect=[
-                    {"gateway_running": True, "gateway_drainable": False},
-                    {"gateway_running": True, "gateway_drainable": True},
-                ]):
+                    {"gateway_running": True, "gateway_drainable": False}
+                ] * 31 + [{"gateway_running": True, "gateway_drainable": True}]):
             updater.resume(updater.SERVICES)
-        wait.assert_called_once_with(2)
+        self.assertEqual(wait.call_count, 31)
+        wait.assert_called_with(2)
 
     def test_busy_or_unknown_gateway_after_partial_resume_keeps_runtime_and_services(self):
         for state in ("busy", "unknown"):

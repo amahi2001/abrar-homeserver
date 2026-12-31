@@ -61,11 +61,11 @@ loaded native decoder version and compression round trip checked directly.
 | GitHub Actions runners | Hourly retry; package rebuild at least weekly | Official stable vendor image, Ubuntu package updates, Node 24 checks, idle replacement, registration health and image rollback |
 | Development boxes | Sunday 07:00 and hourly retry | Refreshed Node 24/Bun/Codex/Claude/uv pins, package rebuild, runtime/tool checks, existing agent/project locks, image/config rollback |
 
-Warden updates use the dedicated `warden-nixpkgs` input for Node 22.23.5
-and npm 10.9.11. Revisit this pin when Warden accepts newer Node minor
-versions. Its launcher follows
-the installed manifest, keeping older releases on Node 24 and restoring that
-runtime choice on rollback. Browser tooling continues to use Node 24.
+Hermes updates Warden with the system's Node 22.24.x and npm 10.9.11.
+The launcher checks the installed manifest and selects the matching runtime
+after an update or rollback. The dedicated `warden-nixpkgs` input supplies
+Node 22.23.5 for Codex's Warden 0.2.78 and older Hermes snapshots.
+Legacy Warden releases requiring Node 24 and browser tooling use Node 24.
 
 Maintenance does not advance user skills/plugin locks or modify project source.
 Stopped dev projects and on-demand Sonarr/Radarr stay stopped. Docker upgrades

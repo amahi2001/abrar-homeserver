@@ -2,11 +2,11 @@
 {
   config,
   pkgs,
-  wardenNode,
   ...
 }:
 let
   browser = config.services.hermes-agent.mcpServers.cloakbrowser;
+  wardenNode = pkgs.nodejs_22;
   # Warden declares patch-level engines for both Node and npm.
   wardenNpm =
     pkgs.runCommand "warden-npm-10.9.11"

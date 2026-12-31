@@ -2,6 +2,7 @@
   pkgs,
   lib,
   config,
+  wardenNode,
   ...
 }:
 let
@@ -111,14 +112,14 @@ let
       exec ${pinchtab}/bin/pinchtab --server http://127.0.0.1:9867 --agent-id codex mcp
     '';
   };
-  # Use the same supported Node/npm pair as Hermes's Warden updater.
+  # Codex's Warden 0.2.78 shares npm with Hermes but requires Node 22.23.x.
   wardenNpmRoot = dirOf (dirOf config.systemd.services.hermes-mcp-update.environment.NPM_BIN);
   wardenLauncher = pkgs.writeShellApplication {
     name = "codex-warden";
     text = ''
       credentials="''${XDG_CONFIG_HOME:-$HOME/.config}/codex-warden/credentials.json"
       exec ${pkgs.python3}/bin/python -P ${./skills/vaultwarden/launch.py} "$credentials" \
-        ${lib.getExe pkgs.bitwarden-cli} ${wardenNpmRoot}/bin/node \
+        ${lib.getExe pkgs.bitwarden-cli} ${wardenNode}/bin/node \
         ${wardenNpmRoot}/lib/npm/bin/npx-cli.js
     '';
   };

@@ -142,7 +142,9 @@ def resume(services):
     if not services:
         return
     run("systemctl", "start", *reversed(services))
-    for attempt in range(30):
+    # Cold gateway startup plus Telegram connection can take over a minute.
+    attempts = 60
+    for attempt in range(attempts):
         try:
             # is-active with multiple units succeeds if *any* unit is active.
             for service in services:
@@ -154,7 +156,7 @@ def resume(services):
                 return
         except (ValueError, RuntimeError, subprocess.SubprocessError):
             pass
-        if attempt < 29:
+        if attempt + 1 < attempts:
             time.sleep(2)
     raise RuntimeError("Hermes did not recover after MCP maintenance")
 

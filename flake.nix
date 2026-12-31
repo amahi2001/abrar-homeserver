@@ -7,7 +7,7 @@
     media-nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
     # Supplies stable security fixes before the full channel advances.
     security-nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11-small";
-    # Warden's strict npm engine requires the 22.23.x line.
+    # Codex's Warden pin and older Hermes snapshots require Node 22.23.x.
     warden-nixpkgs.url = "github:NixOS/nixpkgs/69467f449339164b3f036b1dfa27b1b0c5e38925";
     hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.3";
     cloakbrowser.url = "github:CloakHQ/CloakBrowser";
