@@ -58,7 +58,7 @@ class AvailabilityTests(unittest.TestCase):
     def test_empty_library_folder_does_not_hide_missing_film(self):
         (self.movies / "Buddy (2026)").mkdir()
         self.run_check()
-        self.search.assert_called_once_with("Buddy 2026", 10)
+        self.search.assert_called_once_with("Buddy 2026", 10, deep=True)
 
     def test_exact_title_and_year(self):
         for name in ("Buddy.1997.1080p", "Buddy Returns (2026)", "My Buddy (2026)"):

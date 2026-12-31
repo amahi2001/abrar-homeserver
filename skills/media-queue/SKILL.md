@@ -45,7 +45,7 @@ result or queue anything until the user replies with its number(s).
 - For anime, rank Nyaa results first. If the user did not specify subtitles or
   a dub, ask exactly once which they want before searching. English dub is the
   usual preference, but do not silently assume it when they omitted the choice.
-- For other media, compare all configured indexers and rank qualifying results
+- For other media, compare the returned releases and rank qualifying results
   by the quality policy above, then seeders and size.
 
 ## On-demand library managers
@@ -214,7 +214,7 @@ for scheduled movie availability checks. This checks Transmission (including
 in-progress downloads) and actual movie files in the organized library before
 searching. An existing title/year, no qualifying release, or an already-reported
 release produces empty stdout. Swarm counts do not count as new releases.
-The command applies the film quality policy and preserves original result numbers.
+The command uses deep search, applies the film quality policy and preserves original result numbers.
 Explicit upgrade searches should continue to use `media-queue search`.
 
 Create these reminders as Hermes `--no-agent --script` jobs with a local shell
@@ -232,6 +232,15 @@ a current search cache and the existing numbered-selection confirmation flow.
    ```bash
    sudo media-queue search "<title>" --limit 10
    ```
+
+   Quick search runs YTS, Nyaa.si and Knaben together. It tries Internet
+   Archive automatically when none reports a usable result with seeders.
+   For a deep search, or if the fast results miss the requested quality or
+   language, use `sudo media-queue search "<title>" --deep --limit 10`.
+   This includes Internet Archive from the start. Both modes skip disabled
+   sources and sources in Prowlarr's retry window. Neither uses other indexers.
+   If a source fails, label partial results as incomplete. Use only the latest
+   search's numbers. Identical torrent hashes share a single result.
 
    Present title, source, size, seeders, and result number. Never print or
    paste Prowlarr download URLs: they contain an internal credential.
@@ -278,7 +287,8 @@ Never bypass or alter these controls while fulfilling a media request:
 
 ```bash
 sudo media-queue health
-sudo media-queue search "<title>" [--limit 10]
+sudo media-queue search "<title>" [--limit 10] [--deep]
+sudo journalctl -t media-queue-search --since today --no-pager -n 40
 sudo media-queue queue --query "<title and release terms>" --index <number> [<number> ...] --confirm [--dry-run]
 sudo media-queue status
 sudo media-queue watch
@@ -288,6 +298,10 @@ sudo media-organizer review <torrent-hash>
 
 Use `--dry-run` to validate a specific result and all network guardrails without
 adding it. The implementation is in `scripts/media_queue.py`.
+
+The search log records per-source status, time in milliseconds and counts.
+`unique` counts rows kept after removing duplicates in source order. Check
+Prowlarr history for upstream failures that produced an empty API response.
 
 For requests to remove, unseed, archive, purge, or free space from downloaded
 media, switch to the `media-cleanup` skill and its guarded CLI. Do not use

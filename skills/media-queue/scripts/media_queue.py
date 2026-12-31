@@ -2,23 +2,29 @@
 """Safely search Prowlarr and queue selected results in VPN-isolated Transmission."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import syslog
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 PROWLARR_CONFIG = Path("/var/lib/prowlarr/config.xml")
 PROWLARR_API = "http://127.0.0.1:9696/api/v1"
 PROWLARR_DOCKER_GATEWAY = "172.17.0.1:9696"
+# Prowlarr definition names survive renames and re-adding an indexer.
+QUICK_SOURCES = ("yts", "nyaasi", "Knaben")
+ARCHIVE = "internetarchive"
 TRANSMISSION_DOWNLOAD_DIR = "/downloads/library/manual"
 TEMP_TORRENT = "/tmp/media-queue.torrent"
 WATCH_STATE = Path("/var/lib/media-queue/watch-state.json")
@@ -61,7 +67,7 @@ def prowlarr_key():
     return match.group(1)
 
 
-def api_get(path, query=None):
+def api_get(path, query=None, *, timeout=45):
     url = f"{PROWLARR_API}{path}"
     if query:
         url = f"{url}?{urlencode(query)}"
@@ -71,14 +77,14 @@ def api_get(path, query=None):
         # namespace; this is private Docker bridge traffic, not a LAN service.
         "Host": PROWLARR_DOCKER_GATEWAY,
     })
-    return api_request(request)
+    return api_request(request, timeout=timeout)
 
 
-def api_request(request):
+def api_request(request, *, timeout=45):
     try:
-        with urlopen(request, timeout=45) as response:
+        with urlopen(request, timeout=timeout) as response:
             return json.load(response)
-    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
+    except (HTTPException, OSError, ValueError) as error:
         raise QueueError("Prowlarr API is unavailable.") from error
 
 
@@ -124,23 +130,111 @@ def network_guardrails():
     ])
 
 
-def search_results(query, limit):
-    data = api_get("/search", {
-        "query": query,
-        "type": "search",
-        "limit": max(limit, 1),
-        "offset": 0,
-    })
-    if not isinstance(data, list):
-        raise QueueError("Prowlarr returned an unexpected search response.")
-    # Some indexers, notably Nyaa.si, expose a magnetUrl rather than a
-    # Prowlarr downloadUrl. Keep both forms; queue_results validates and adds
-    # either one inside Transmission's Gluetun namespace.
-    return [
-        item for item in data
-        if item.get("protocol") == "torrent"
-        and (item.get("downloadUrl") or item.get("magnetUrl"))
-    ]
+def torrent_hash(item):
+    """An absent or invalid hash is never proof of a duplicate."""
+    value = item.get("infoHash") or ""
+    magnet = item.get("magnetUrl") or ""
+    if not isinstance(value, str):
+        return None
+    if not value and isinstance(magnet, str) and magnet.startswith("magnet:?"):
+        topics = parse_qs(magnet[8:]).get("xt", [])
+        value = next((t[9:] for t in topics if t.lower().startswith("urn:btih:")), "")
+    if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        return value.lower()
+    if re.fullmatch(r"[A-Za-z2-7]{32}", value):
+        return base64.b32decode(value.upper()).hex()
+    return None
+
+
+def search_sources():
+    try:
+        indexers = api_get("/indexer", timeout=3)
+        status = api_get("/indexerstatus", timeout=3)
+        blocked = {s["indexerId"] for s in status if s.get("disabledTill")
+                   and datetime.fromisoformat(s["disabledTill"]).timestamp() > time.time()}
+        return {i["definitionName"]: i["id"] for i in indexers
+                if i["enable"] and i["supportsSearch"] and i["protocol"] == "torrent"
+                and isinstance(i["id"], int) and i["id"] > 0 and i["id"] not in blocked}
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise QueueError("Unexpected Prowlarr indexer status.") from error
+
+
+def search_source(indexer_id, query, limit, deadline):
+    start = time.monotonic()
+    if start >= deadline:
+        return None, 0
+    try:
+        # Omitting indexerIds would send the query to every enabled source.
+        data = api_get("/search", {
+            "query": query, "type": "search", "indexerIds": indexer_id,
+            "limit": max(limit, 1), "offset": 0,
+        }, timeout=deadline - start)
+        if not isinstance(data, list) or any(not isinstance(row, dict) or
+                                             row.get("indexerId") != indexer_id for row in data):
+            raise QueueError("Unexpected Prowlarr search response.")
+        # Nyaa.si can supply magnetUrl only. Keep both link forms for the VPN handoff.
+        rows = [r for r in data if r.get("protocol") == "torrent" and
+                any(isinstance(r.get(k), str) and r[k] for k in ("downloadUrl", "magnetUrl"))]
+    except QueueError:
+        rows = None
+    return rows, round((time.monotonic() - start) * 1000)
+
+
+def seeded(item):
+    return isinstance(item.get("seeders"), int) and item["seeders"] > 0
+
+
+def search_results(query, limit, *, deep=False):
+    deadline = time.monotonic() + 40
+    sources = search_sources()
+    results, positions, failures = [], {}, []
+    syslog.openlog("media-queue-search")
+    names = (*QUICK_SOURCES, ARCHIVE)
+    if not any(name in sources for name in names):
+        raise QueueError("No search sources are currently available.")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        quick_deadline = time.monotonic() + 6
+        jobs = {n: pool.submit(search_source, sources[n], query, limit,
+                               deadline if n == ARCHIVE else quick_deadline)
+                for n in names if n in sources and (n != ARCHIVE or deep)}
+
+        # Consume in source order so response timing never changes result numbers.
+        for name in names:
+            if name == ARCHIVE and not deep and any(map(seeded, results)):
+                break
+            if name not in sources:
+                syslog.syslog(f"source={name} status=unavailable")
+                if name == ARCHIVE:
+                    print("Internet Archive unavailable. Quick results only.", file=sys.stderr)
+                continue
+            if name in jobs:
+                rows, ms = jobs[name].result()
+            else:
+                rows, ms = search_source(sources[name], query, limit, deadline)
+            if rows is None:
+                failures.append(name)
+                syslog.syslog(f"source={name} status=failed latency_ms={ms}")
+                continue
+            before = len(results)
+            for item in rows:
+                key = torrent_hash(item)
+                if key in positions:
+                    slot = positions[key]
+                    if seeded(item) and not seeded(results[slot]):
+                        results[slot] = item
+                    continue
+                if key:
+                    positions[key] = len(results)
+                results.append(item)
+            status = "ok" if rows else "empty"
+            syslog.syslog(f"source={name} status={status} latency_ms={ms} "
+                          f"usable={len(rows)} unique={len(results) - before}")
+    if failures:
+        message = "Search incomplete. Failed sources: " + ", ".join(failures)
+        if not results:
+            raise QueueError(message)
+        print(message, file=sys.stderr)
+    return results
 
 
 def readable_size(value):
@@ -203,7 +297,7 @@ def check_availability(title, year, limit):
         seen = []
     except (OSError, ValueError) as error:
         raise QueueError("Cannot read availability history; refusing to repeat alerts.") from error
-    results = search_results(query, limit)
+    results = search_results(query, limit, deep=True)
     qualifying = []
     for number, result in enumerate(results, start=1):
         name = result.get("title", "")
@@ -557,6 +651,7 @@ def parse_args():
     search = subparsers.add_parser("search", help="search configured Prowlarr indexers")
     search.add_argument("query")
     search.add_argument("--limit", type=int, default=10)
+    search.add_argument("--deep", action="store_true", help="include Internet Archive even when quick results have seeders")
     availability = subparsers.add_parser("availability", help="notify only for new releases of a missing movie; silent if queued or owned")
     availability.add_argument("title")
     availability.add_argument("--year", required=True, type=int, choices=range(1900, 2101), metavar="YYYY")
@@ -585,7 +680,7 @@ def main():
         network_guardrails()
         print(command(TRANSMISSION + ["--list"]), end="")
     elif args.command == "search":
-        results = search_results(args.query, args.limit)
+        results = search_results(args.query, args.limit, deep=args.deep)
         cache_search_results(args.query, results)
         print_results(results)
     elif args.command == "availability":
