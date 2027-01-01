@@ -42,6 +42,12 @@ result or queue anything until the user replies with its number(s).
   unless the user asks for that size or no acceptable 1440p/1080p result exists.
 - For films, rank YTS results first among otherwise comparable qualifying
   releases. Use other configured indexers when YTS has no suitable match.
+- Prefer TorrentsCSV over RuTor for comparable English-language options.
+  Check release labels for the requested language. An English title or English
+  subtitles alone do not establish English audio. Treat `audio=English-labeled`
+  as a release claim. Keep `audio=unverified` out of English recommendations.
+  List those separately with a warning only when the user asks for broader
+  coverage or another language. Never assume the original audio is included.
 - For anime, rank Nyaa results first. If the user did not specify subtitles or
   a dub, ask exactly once which they want before searching. English dub is the
   usual preference, but do not silently assume it when they omitted the choice.
@@ -233,11 +239,14 @@ a current search cache and the existing numbered-selection confirmation flow.
    sudo media-queue search "<title>" --limit 10
    ```
 
-   Quick search runs YTS, Nyaa.si and Knaben together. It tries Internet
-   Archive automatically when none reports a usable result with seeders.
+   Quick search runs YTS, Nyaa.si, Knaben, TorrentsCSV and RuTor together.
+   It keeps RuTor results explicitly labeled for English audio or dubbing.
+   It tries Internet Archive automatically when no usable result has seeders.
    For a deep search, or if the fast results miss the requested quality or
    language, use `sudo media-queue search "<title>" --deep --limit 10`.
-   This includes Internet Archive from the start. Both modes skip disabled
+   Deep search also shows RuTor results with unverified audio and includes
+   Internet Archive from the start. Availability alerts exclude unverified
+   RuTor results. Both modes skip disabled
    sources and sources in Prowlarr's retry window. Neither uses other indexers.
    If a source fails, label partial results as incomplete. Use only the latest
    search's numbers. Identical torrent hashes share a single result.
@@ -255,8 +264,8 @@ a current search cache and the existing numbered-selection confirmation flow.
    sudo media-queue queue --query "<title and release terms>" --index <number> [<number> ...] --confirm
    ```
 
-   The CLI resolves either a torrent descriptor or a magnet redirect entirely
-   through the Gluetun namespace, then adds it to Transmission at
+   The CLI passes a validated magnet directly to VPN-isolated Transmission
+   or resolves a descriptor or magnet redirect through Gluetun. It saves to
    `/srv/data/media/library/manual` after completion.
 3. After queueing, tell the user the download and automatic organization are
    being watched. A persistent five-minute Telegram watcher discovers both
@@ -300,6 +309,7 @@ Use `--dry-run` to validate a specific result and all network guardrails without
 adding it. The implementation is in `scripts/media_queue.py`.
 
 The search log records per-source status, time in milliseconds and counts.
+`filtered` counts RuTor rows withheld by the quick search audio filter.
 `unique` counts rows kept after removing duplicates in source order. Check
 Prowlarr history for upstream failures that produced an empty API response.
 

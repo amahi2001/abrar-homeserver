@@ -54,6 +54,74 @@ class SearchTests(unittest.TestCase):
     def search(self, **kwargs):
         return queue.search_results("private query", 10, **kwargs)
 
+    def add_sources(self):
+        self.indexers.extend(dict(self.indexers[0], id=i, definitionName=name)
+                             for i, name in enumerate(("TorrentsCSV", "rutor"), 75))
+        self.answers.update({75: [], 76: []})
+
+    def test_csv_guid_needs_matching_infohash_and_deduplicates_before_rutor(self):
+        self.add_sources()
+        digest = "c" * 40
+        magnet = "magnet:?xt=urn:btih:" + digest
+        csv = dict(release(75, digest), downloadUrl=None, guid=magnet)
+        self.answers[75] = [dict(csv, guid="https://invalid.test/"),
+                            dict(csv, infoHash="d" * 40), dict(csv, infoHash=None),
+                            dict(csv, guid=magnet + "&tr=extra"), csv]
+        self.answers[76] = [dict(release(76, digest), title="Example English Dub")]
+        result = self.search()
+        self.assertEqual(set(self.queries), {70, 72, 73, 75, 76})
+        self.assertEqual(result, [release(70), dict(csv, magnetUrl=magnet)])
+        self.assertEqual(queue.selected_source(result[1]), magnet)
+
+    def test_rutor_quick_requires_audio_label_deep_marks_uncertainty(self):
+        self.add_sources()
+        self.answers[76] = [dict(release(76, "c" * 40), title="Пример / Example (English Subs)"),
+                            dict(release(76, "d" * 40), title="Example.ENG.Audio.1080p"),
+                            dict(release(76, "e" * 40), title="Пример / Example")]
+        quick = self.search()
+        self.assertEqual([r.get("audioHint") for r in quick], [None, "English-labeled"])
+        deep = self.search(deep=True)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            queue.print_results(deep)
+        self.assertEqual(output.getvalue().count("audio=unverified"), 2)
+        self.assertIn("audio=English-labeled", output.getvalue())
+        self.assertTrue(queue.english_audio_label("Example English Dub"))
+
+    def test_unverified_audio_does_not_prevent_archive_fallback(self):
+        self.add_sources()
+        self.answers[70] = []
+        self.answers[76] = [release(76)]
+        self.assertEqual(self.search(), self.answers[71])
+
+    def test_direct_magnet_handoff_uses_vpn_and_no_descriptor(self):
+        uri = "magnet:?xt=urn:btih:" + "c" * 40
+        item = {"magnetUrl": uri, "infoHash": "c" * 40}
+        guard = self.enterContext(patch.object(queue, "network_guardrails"))
+        self.enterContext(patch.object(queue, "transmission_torrents", return_value=[]))
+        self.enterContext(patch.object(queue, "record_watched_torrents", return_value=0))
+        fetch = self.enterContext(patch.object(queue, "fetch_descriptor"))
+        run = self.enterContext(patch.object(queue.subprocess, "run"))
+        command = self.enterContext(patch.object(queue, "command"))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        queue.queue_results([item], dry_run=True)
+        command.assert_not_called()
+        run.assert_not_called()
+        with self.assertRaises(queue.QueueError):
+            queue.queue_results([item, dict(item, infoHash="a" * 40)], dry_run=False)
+        command.assert_not_called()
+        queue.queue_results([item], dry_run=False)
+        self.assertEqual(guard.call_count, 3)
+        fetch.assert_not_called()
+        command.assert_called_once_with(queue.TRANSMISSION + [
+            "--add", uri, "--download-dir", queue.TRANSMISSION_DOWNLOAD_DIR, "--no-start-paused"])
+
+    def test_bridge_links_still_require_private_endpoint(self):
+        self.assertEqual(queue.selected_source(release(70)), release(70)["downloadUrl"])
+        self.assertEqual(queue.selected_source({"magnetUrl": "http://127.0.0.1:9696/result"}),
+                         "http://172.17.0.1:9696/result")
+        with self.assertRaises(queue.QueueError):
+            queue.selected_source({"downloadUrl": "https://invalid.test/"})
+
     def test_quick_skips_archive_and_unlisted_sources_and_logs_no_search_data(self):
         self.assertEqual(self.search(), [release(70)])
         self.assertEqual(set(self.queries), {70, 72, 73})

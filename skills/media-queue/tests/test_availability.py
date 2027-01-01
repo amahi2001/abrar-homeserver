@@ -87,6 +87,11 @@ class AvailabilityTests(unittest.TestCase):
         self.assertEqual(self.run_check(), "")
         self.assertFalse(queue.SEARCH_CACHE.exists())
 
+    def test_unverified_rutor_audio_does_not_trigger_an_alert(self):
+        self.search.return_value = [self.release(indexer="RuTor", audioHint="unverified")]
+        self.assertEqual(self.run_check(), "")
+        self.assertFalse(queue.SEARCH_CACHE.exists())
+
     def test_download_queued_during_search_suppresses_alert(self):
         self.search.return_value = [self.release()]
         self.torrents.side_effect = [[], [{"name": "Buddy 2026 1080p"}]]

@@ -23,7 +23,7 @@ PROWLARR_CONFIG = Path("/var/lib/prowlarr/config.xml")
 PROWLARR_API = "http://127.0.0.1:9696/api/v1"
 PROWLARR_DOCKER_GATEWAY = "172.17.0.1:9696"
 # Prowlarr definition names survive renames and re-adding an indexer.
-QUICK_SOURCES = ("yts", "nyaasi", "Knaben")
+QUICK_SOURCES = ("yts", "nyaasi", "Knaben", "TorrentsCSV", "rutor")
 ARCHIVE = "internetarchive"
 TRANSMISSION_DOWNLOAD_DIR = "/downloads/library/manual"
 TEMP_TORRENT = "/tmp/media-queue.torrent"
@@ -159,7 +159,7 @@ def search_sources():
         raise QueueError("Unexpected Prowlarr indexer status.") from error
 
 
-def search_source(indexer_id, query, limit, deadline):
+def search_source(name, indexer_id, query, limit, deadline):
     start = time.monotonic()
     if start >= deadline:
         return None, 0
@@ -172,7 +172,14 @@ def search_source(indexer_id, query, limit, deadline):
         if not isinstance(data, list) or any(not isinstance(row, dict) or
                                              row.get("indexerId") != indexer_id for row in data):
             raise QueueError("Unexpected Prowlarr search response.")
-        # Nyaa.si can supply magnetUrl only. Keep both link forms for the VPN handoff.
+        # TorrentsCSV can return only a bare magnet GUID. Never follow an arbitrary GUID.
+        if name == "TorrentsCSV":
+            for row in data:
+                if not row.get("downloadUrl") and not row.get("magnetUrl"):
+                    digest = torrent_hash(row)
+                    magnet = f"magnet:?xt=urn:btih:{digest}"
+                    if digest and str(row.get("guid", "")).lower() == magnet:
+                        row["magnetUrl"] = magnet
         rows = [r for r in data if r.get("protocol") == "torrent" and
                 any(isinstance(r.get(k), str) and r[k] for k in ("downloadUrl", "magnetUrl"))]
     except QueueError:
@@ -184,6 +191,12 @@ def seeded(item):
     return isinstance(item.get("seeders"), int) and item["seeders"] > 0
 
 
+def english_audio_label(title):
+    # A translated title or English subtitles say nothing about the audio track.
+    return bool(re.search(r"(?i)\b(?:eng(?:lish)?[\W_]+(?:audio|dub(?:bed)?)|"
+                          r"(?:audio|dub(?:bed)?)[\W_]+eng(?:lish)?)\b", title or ""))
+
+
 def search_results(query, limit, *, deep=False):
     deadline = time.monotonic() + 40
     sources = search_sources()
@@ -192,9 +205,9 @@ def search_results(query, limit, *, deep=False):
     names = (*QUICK_SOURCES, ARCHIVE)
     if not any(name in sources for name in names):
         raise QueueError("No search sources are currently available.")
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
         quick_deadline = time.monotonic() + 6
-        jobs = {n: pool.submit(search_source, sources[n], query, limit,
+        jobs = {n: pool.submit(search_source, n, sources[n], query, limit,
                                deadline if n == ARCHIVE else quick_deadline)
                 for n in names if n in sources and (n != ARCHIVE or deep)}
 
@@ -210,17 +223,24 @@ def search_results(query, limit, *, deep=False):
             if name in jobs:
                 rows, ms = jobs[name].result()
             else:
-                rows, ms = search_source(sources[name], query, limit, deadline)
+                rows, ms = search_source(name, sources[name], query, limit, deadline)
             if rows is None:
                 failures.append(name)
                 syslog.syslog(f"source={name} status=failed latency_ms={ms}")
                 continue
             before = len(results)
+            filtered = 0
             for item in rows:
+                if name == "rutor":
+                    labeled = english_audio_label(item.get("title"))
+                    if not labeled and not deep:
+                        filtered += 1
+                        continue
+                    item["audioHint"] = "English-labeled" if labeled else "unverified"
                 key = torrent_hash(item)
                 if key in positions:
                     slot = positions[key]
-                    if seeded(item) and not seeded(results[slot]):
+                    if seeded(item) and not seeded(results[slot]) and item.get("audioHint") != "unverified":
                         results[slot] = item
                     continue
                 if key:
@@ -228,7 +248,7 @@ def search_results(query, limit, *, deep=False):
                 results.append(item)
             status = "ok" if rows else "empty"
             syslog.syslog(f"source={name} status={status} latency_ms={ms} "
-                          f"usable={len(rows)} unique={len(results) - before}")
+                          f"usable={len(rows) - filtered} unique={len(results) - before} filtered={filtered}")
     if failures:
         message = "Search incomplete. Failed sources: " + ", ".join(failures)
         if not results:
@@ -262,6 +282,7 @@ def print_results(results, indices=None):
             f"size={readable_size(result.get('size'))} "
             f"seeders={result.get('seeders', '?')} "
             f"leechers={result.get('leechers', '?')}"
+            + (f" audio={result['audioHint']}" if result.get("audioHint") else "")
         )
 
 
@@ -302,7 +323,7 @@ def check_availability(title, year, limit):
     for number, result in enumerate(results, start=1):
         name = result.get("title", "")
         resolution = re.search(r"(?i)(?<!\d)(2160|1440|1080)p\b", name)
-        if (not movie_matches(name, title, year) or not resolution
+        if (result.get("audioHint") == "unverified" or not movie_matches(name, title, year) or not resolution
                 or re.search(r"(?i)\b(?:cam|camrip|hdcam|telesync)\b", name)):
             continue
         size = result.get("size")
@@ -458,46 +479,50 @@ def record_watched_torrents(before_ids, results):
     return len(new_torrents)
 
 
+def selected_source(result):
+    if result.get("downloadUrl"):
+        validate_download_url(result["downloadUrl"])
+        return result["downloadUrl"]
+    magnet = result.get("magnetUrl")
+    if not magnet:
+        raise QueueError("The selected indexer did not provide a usable torrent or magnet link.")
+    if not magnet.startswith("magnet:"):
+        return normalize_prowlarr_download_url(magnet)
+    # Pass only the validated hash to Transmission, never arbitrary magnet parameters.
+    digest = torrent_hash({"magnetUrl": magnet})
+    if not digest or digest != torrent_hash(result):
+        raise QueueError("Invalid or mismatched magnet hash.")
+    return f"magnet:?xt=urn:btih:{digest}"
+
+
+def fetch_descriptor(download_url):
+    descriptor = subprocess.run([
+        "docker", "exec", "-e", f"MEDIA_QUEUE_DOWNLOAD_URL={download_url}",
+        "transmission-vpn", "sh", "-ceu",
+        f"umask 077; rm -f {TEMP_TORRENT}; "
+        f"wget -q --timeout=30 --tries=1 -O {TEMP_TORRENT} \"$MEDIA_QUEUE_DOWNLOAD_URL\"; "
+        f"test -s {TEMP_TORRENT}",
+    ], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if descriptor.returncode == 0:
+        return TEMP_TORRENT
+    # Some Prowlarr downloads redirect to a magnet inside Gluetun.
+    magnet = magnet_from_download_redirect(download_url)
+    if not magnet:
+        raise QueueError("The selected indexer did not provide a usable torrent or magnet link.")
+    return magnet
+
+
 def queue_results(results, dry_run):
     network_guardrails()
-    for result in results:
-        if result.get("downloadUrl"):
-            validate_download_url(result["downloadUrl"])
-        elif result.get("magnetUrl"):
-            if result["magnetUrl"].startswith("magnet:"):
-                validate_magnet_uri(result["magnetUrl"])
-            else:
-                normalize_prowlarr_download_url(result["magnetUrl"])
-        else:
-            raise QueueError("The selected indexer did not provide a usable torrent or magnet link.")
+    sources = [selected_source(result) for result in results]
     if dry_run:
         for result in results:
             print(f"Guardrails passed. Would queue: {result.get('title', 'selected result')}")
         return
     before_ids = {torrent.get("id") for torrent in transmission_torrents()}
     try:
-        for result in results:
-            if result.get("magnetUrl") and not result.get("downloadUrl"):
-                download_url = normalize_prowlarr_download_url(result["magnetUrl"])
-            else:
-                download_url = result["downloadUrl"]
-            descriptor = subprocess.run([
-                "docker", "exec", "-e", f"MEDIA_QUEUE_DOWNLOAD_URL={download_url}",
-                "transmission-vpn", "sh", "-ceu",
-                f"umask 077; rm -f {TEMP_TORRENT}; "
-                f"wget -q --timeout=30 --tries=1 -O {TEMP_TORRENT} \"$MEDIA_QUEUE_DOWNLOAD_URL\"; "
-                f"test -s {TEMP_TORRENT}",
-            ], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-            if descriptor.returncode == 0:
-                add_source = TEMP_TORRENT
-            else:
-                # Some indexers return a Prowlarr 30x response whose Location
-                # is a magnet URI rather than a torrent descriptor. Resolve it
-                # in the same VPN-isolated namespace, then give it directly to
-                # Transmission in that namespace.
-                add_source = magnet_from_download_redirect(download_url)
-                if add_source is None:
-                    raise QueueError("The selected indexer did not provide a usable torrent or magnet link.")
+        for source in sources:
+            add_source = source if source.startswith("magnet:") else fetch_descriptor(source)
             command(TRANSMISSION + [
                 "--add", add_source, "--download-dir", TRANSMISSION_DOWNLOAD_DIR,
                 "--no-start-paused",
