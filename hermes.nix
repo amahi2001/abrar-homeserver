@@ -478,6 +478,7 @@ in
     # Deployed skills must remain readable when the editable checkout is private.
     "L+ /var/lib/hermes/.hermes/skills/media/media-queue - - - - ${./skills/media-queue}"
     "L+ /var/lib/hermes/.hermes/skills/media/media-cleanup - - - - ${./skills/media-cleanup}"
+    "L+ /var/lib/hermes/.hermes/skills/media/media-operations - - - - ${./skills/media-operations}"
     "L+ /var/lib/hermes/.hermes/skills/media/media-subtitles - - - - ${./skills/media-subtitles}"
     "d /var/lib/hermes/.hermes/scripts 0755 hermes hermes -"
     # A real local copy is required: Hermes rejects scheduler scripts that

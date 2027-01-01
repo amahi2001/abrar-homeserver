@@ -3,12 +3,15 @@
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -368,6 +371,17 @@ def show_list():
         )
 
 
+def save_plan(plan):
+    # The wrapper holds library.lock across each command. A different request
+    # must not silently supersede an outstanding series confirmation.
+    if PLAN_FILE.exists():
+        old = json.loads(PLAN_FILE.read_text())
+        if ("series-delete" in (old["action"], plan["action"])
+                and time.time() - old["createdAt"] < PLAN_LIFETIME):
+            raise CleanupError("Another cleanup plan is pending. Confirm or cancel it first.")
+    save_private_json(PLAN_FILE, plan)
+
+
 def create_plan(reference, mode):
     torrent = find_torrent(reference)
     snapshot = plan_snapshot(torrent, mode)
@@ -381,7 +395,7 @@ def create_plan(reference, mode):
         "snapshot": snapshot,
         "token": token,
     }
-    save_private_json(PLAN_FILE, plan)
+    save_plan(plan)
     print(f"Cleanup plan ({mode}) for Transmission ID {snapshot['id']}: {snapshot['name']}")
     print(f"Source: {snapshot['source']}")
     payload_size = sum(item["size"] for item in snapshot["files"]) or snapshot["size"]
@@ -419,7 +433,7 @@ def create_path_delete_plan(paths):
         "snapshot": snapshot,
         "token": token,
     }
-    save_private_json(PLAN_FILE, plan)
+    save_plan(plan)
     files = [file for target in snapshot["targets"] for file in target["files"]]
     allocated = allocated_bytes(Path(item["path"]) for item in files)
     print(f"Permanent deletion plan for {len(snapshot['targets'])} managed-media path(s)")
@@ -521,8 +535,8 @@ def ensure_manager(kind, started):
         check=False,
     ).returncode == 0
     if not active:
+        started.add(kind)  # A readiness failure can leave the daemon running.
         command(["media-library", "start", "sonarr" if kind == "tv" else "radarr"])
-        started.add(kind)
 
 
 def records_for_paths(kind, paths):
@@ -729,6 +743,389 @@ def apply_path_delete(plan):
     print(f"Permanently deleted {len(targets)} managed-media path(s).")
 
 
+def series_record(title, year, *, live=False):
+    # Preview must not wake Sonarr or trigger a rescan. Check the same binding
+    # through its live API after startup, before touching even the first job.
+    if live:
+        records = manager_api("tv", "/series")
+    else:
+        database = MANAGERS["tv"]["config"].with_name("sonarr.db")
+        try:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                rows = db.execute("SELECT Id, Title, Year, TvdbId, Path FROM Series")
+                records = [dict(id=i, title=t, year=y, tvdbId=v, path=p) for i, t, y, v, p in rows]
+        except sqlite3.Error as error:
+            raise CleanupError("Cannot inspect the read-only Sonarr catalog.") from error
+    matches = [r for r in records if r["title"] == title and r["year"] == year]
+    if len(matches) != 1 or not title or not title.isprintable():
+        raise CleanupError("Specify one exact Sonarr title and premiere year.")
+    row = matches[0]
+    root = Path(row["path"])
+    if (root.parent != LIBRARY_ROOTS["tv"] or root.resolve() != root or not root.is_dir()
+            or not row["id"] or not row["tvdbId"]):
+        raise CleanupError("Invalid Sonarr series identity or managed TV path.")
+    for other in records:
+        if other is row:
+            continue
+        path = Path(other["path"]).resolve()
+        if path.is_relative_to(root) or root.is_relative_to(path):
+            raise CleanupError("Ambiguous Sonarr directory ownership.")
+    return {k: row[k] for k in ("id", "title", "year", "tvdbId", "path")}
+
+
+def series_queue(record):
+    title = r"[ ._-]+".join(re.escape(word) for word in record["title"].split())
+    # Require a season boundary immediately after the exact title/optional year.
+    # A name is only a candidate. Every video must also link to this Sonarr root.
+    pattern = re.compile(
+        rf"{title}[ ._-]+(?:(?:\({record['year']}\)|{record['year']})[ ._-]+)?"
+        r"(?:s\d{1,3}|season[ ._-]+\d{1,3})(?=e\d|[ ._-]|$)", re.I)
+    queue = transmission_torrents()
+    selected = [t for t in queue if pattern.match(t["name"])]
+    ids = Counter(t["id"] for t in queue)
+    hashes = Counter(str(t.get("hash_string")).lower() for t in queue)
+    for job in selected:
+        key = job.get("hash_string")
+        if (type(job["id"]) is not int or job["id"] <= 0 or ids[job["id"]] != 1
+                or not isinstance(key, str) or not re.fullmatch("[a-fA-F0-9]{40}", key)
+                or hashes[key.lower()] != 1):
+            raise CleanupError("Duplicate or invalid Transmission identity.")
+        if (job.get("left_until_done") != 0 or job.get("percent_done") != 1
+                or job.get("error") != 0 or job.get("status") not in (0, 5, 6)
+                or not job.get("total_size") or job["total_size"] != job.get("size_when_done")):
+            raise CleanupError(f"Job {job['id']} is incomplete, checking or in error.")
+        source = source_path(job, require_exists=False)
+        for other in queue:
+            if other is job:
+                continue
+            for path in payload_paths(other):
+                if source.is_relative_to(path) or path.is_relative_to(source):
+                    raise CleanupError(f"Overlapping Transmission jobs {job['id']} and {other['id']}.")
+    return [{
+        "id": t["id"], "hash": t["hash_string"], "name": t["name"], "added": t["added_date"],
+        "downloadDir": t["download_dir"], "source": str(source_path(t, require_exists=False)),
+        "size": t["total_size"], "status": t["status"],
+    } for t in sorted(selected, key=lambda t: t["id"])]
+
+
+def tree_entries(root):
+    """Do not skip unreadable directories, special files or nested mounts."""
+    def visit(path, device):
+        info = path.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if (not str(path).isprintable() or info.st_dev != device
+                or not (directory or stat.S_ISREG(info.st_mode))):
+            raise CleanupError(f"Unsafe series path {str(path)!r}.")
+        if directory:
+            for child in sorted(path.iterdir()):
+                yield from visit(child, device)
+        yield {"path": str(path), "device": device, "inode": info.st_ino,
+               "directory": directory, "size": info.st_size, "mtime": info.st_mtime_ns,
+               "ctime": info.st_ctime_ns, "nlink": info.st_nlink}
+
+    if root.resolve() != root or not root.exists():
+        raise CleanupError(f"Missing or redirected series path {root}.")
+    return list(visit(root, root.parent.stat().st_dev))
+
+
+def check_manifest(job, files):
+    raw = command(TRANSMISSION + ["--json", "--torrent", job["hash"], "--files"])
+    try:
+        result, = json.loads(raw)["result"]["torrents"]
+        actual = sorted((item["name"], item["length"], item["bytes_completed"]) for item in result["files"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise CleanupError("Invalid Transmission file manifest.") from error
+    base = Path(job["source"]).parent
+    expected = sorted((str(Path(f["path"]).relative_to(base)), f["size"], f["size"]) for f in files)
+    if (result.get("name") != job["name"] or actual != expected
+            or sum(f["size"] for f in files) != job["size"]):
+        raise CleanupError(f"Job {job['id']} has missing, incomplete or unexpected payload files.")
+
+
+VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".webm", ".mov", ".mpg", ".mpeg"}
+
+
+def series_snapshot(record, *, manifests=True):
+    queue = series_queue(record)
+    if not queue:
+        raise CleanupError("No season or episode jobs for this exact series.")
+    library = tree_entries(Path(record["path"]))
+    by_inode = {(f["device"], f["inode"]): f for f in library if not f["directory"]}
+    videos = {Path(f["path"]) for f in library if Path(f["path"]).suffix.lower() in VIDEO_SUFFIXES}
+    subtitles = {}
+    for entry in library:
+        path = Path(entry["path"])
+        if path.suffix.lower() == ".srt":
+            owners = [v for v in videos if v.parent == path.parent and path.name.startswith(v.stem + ".")]
+            if owners and (len(owners) != 1 or entry["nlink"] != 1):
+                raise CleanupError(f"Ambiguous or hard-linked subtitle {path}.")
+            if owners:
+                subtitles.setdefault(owners[0], []).append(entry)
+
+    jobs = []
+    for job in queue:
+        tree = tree_entries(Path(job["source"]))
+        files = [f for f in tree if not f["directory"]]
+        if manifests:
+            check_manifest(job, files)
+        organized = []
+        captions = []
+        for entry in files:
+            link = by_inode.pop((entry["device"], entry["inode"]), None)
+            if not link or entry["nlink"] != 2 or link["nlink"] != 2:
+                raise CleanupError(f"Expected exactly one series hard link for {entry['path']}.")
+            path = Path(link["path"])
+            if path not in videos or Path(entry["path"]).suffix.lower() not in VIDEO_SUFFIXES:
+                raise CleanupError(f"Unrecognized episode file {path}. Inspect this job separately.")
+            videos.remove(path)
+            organized.append(link)
+            captions.extend(subtitles.get(path, []))
+        if not files:
+            raise CleanupError("Empty series payload.")
+        targets = [*tree, *organized, *captions]
+        require_all_links(Path(f["path"]) for f in targets if not f["directory"])
+        require_writable(Path(f["path"]) for f in targets)
+        jobs.append(dict(job, sourceTree=tree, organized=organized, subtitles=captions))
+    if videos:
+        raise CleanupError(f"Unaccounted series video {min(videos)}. Check for other jobs.")
+    return {"record": record, "jobs": jobs, "libraryDirs": [
+        [f["path"], f["device"], f["inode"]] for f in library if f["directory"]
+    ]}
+
+
+def create_series_plan(title, year):
+    snapshot = series_snapshot(series_record(title, year))
+    token = secrets.token_hex(16)
+    now = int(time.time())
+    save_plan({"action": "series-delete", "createdAt": now, "snapshot": snapshot,
+               "token": token, "digest": digest(snapshot)})
+    record = snapshot["record"]
+    print(f"Permanent series deletion {title} ({year}), Sonarr {record['id']}, TVDB {record['tvdbId']}")
+    print(f"Library {record['path']}")
+    print("Stop and remove these jobs, delete the listed payloads, organized links and matched SRTs,")
+    print("then rescan Sonarr. Other files and the series record stay. No quarantine. Execution is not atomic.")
+    for job in snapshot["jobs"]:
+        print(f"ID {job['id']}  {job['hash']}  {job['name']}")
+        print(f"  {STATUS[job['status']]} 100%  {job['size']} bytes  source {job['source']}")
+        for group in ("sourceTree", "organized", "subtitles"):
+            for entry in job[group]:
+                print(f"  DELETE {group} {entry['path']}")
+    print(f"Batch {journal_path(token).stem} expires {time.strftime('%F %T %Z', time.localtime(now + PLAN_LIFETIME))}")
+    print(f"Only after explicit confirmation: media-cleanup apply {token} --confirm")
+
+
+def journal_path(token):
+    return PLAN_FILE.parent / f"series-{digest(token)}.jsonl"
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def append_event(handle, **event):
+    handle.write(json.dumps(dict(event, time=int(time.time())), separators=(",", ":")) + "\n")
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def series_status(reference):
+    paths = list(PLAN_FILE.parent.glob("series-*.jsonl"))
+    if reference:
+        paths = [p for p in paths if p.stem == reference]
+    if not paths:
+        raise CleanupError("No matching series journal.")
+    path = max(paths, key=lambda p: p.stat().st_mtime_ns)
+    print(f"Recovery journal {path}")
+    # A killed writer can leave an incomplete final line. Never infer success.
+    events = []
+    with path.open() as handle:
+        for line in handle:
+            if not line.endswith("\n"):
+                print("Incomplete journal tail. Check the last intent manually.")
+                break
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                print("Damaged journal record. Verify the last valid intent manually.")
+                break
+    if not events:
+        raise CleanupError("Journal creation interrupted. Inspect the plan and live state.")
+    jobs = events[0]["snapshot"]["jobs"]
+    removed = [e["removed"] for e in events if "removed" in e]
+    attempted = {e["job"] for e in events if "job" in e}
+    remaining = [j["id"] for j in jobs if j["id"] not in attempted]
+    intent = next((e for e in reversed(events) if "intent" in e), None)
+    print(f"{events[-1].get('status', 'interrupted')} removed={removed} unattempted={remaining}")
+    print(f"Last intent {intent}. Rescan and final verification complete={any(e.get('verified') for e in events)}")
+    if "error" in events[-1]:
+        print(events[-1]["error"])
+    for job in jobs:
+        print(f"{job['id']} {job['hash']} {job['source']}")
+    print("Inspect the journal, queue, exact paths and Sonarr. An intent may have run. Never replay.")
+
+
+def unlink_planned(entry, linked):
+    # Walk from / using directory descriptors. Never follow a swapped ancestor,
+    # recursively delete an unlisted child or remove an unplanned parent.
+    path = Path(entry["path"])
+    fd = os.open("/", os.O_DIRECTORY)
+    try:
+        for part in path.parent.parts[1:]:
+            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) != (entry["device"], entry["inode"]):
+            raise CleanupError(f"Replaced path {path}.")
+        if entry["directory"]:
+            os.rmdir(path.name, dir_fd=fd)
+        else:
+            if (not stat.S_ISREG(info.st_mode) or info.st_size != entry["size"]
+                    or info.st_mtime_ns != entry["mtime"] or info.st_nlink != entry["nlink"] - int(linked)
+                    or (not linked and info.st_ctime_ns != entry["ctime"])):
+                raise CleanupError(f"File or link changed at {path}.")
+            os.unlink(path.name, dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def job_targets(job):
+    return [*job["sourceTree"], *job["organized"], *job["subtitles"]]
+
+
+def verify_absent(jobs):
+    queue = transmission_torrents()
+    for job in jobs:
+        if any(t["id"] == job["id"] or t["hash_string"].lower() == job["hash"].lower() for t in queue):
+            raise CleanupError(f"Job {job['id']} still listed or ID reused.")
+        for entry in job_targets(job):
+            path = Path(entry["path"])
+            if path.resolve() != path:
+                raise CleanupError(f"Redirected path after deletion {path}.")
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise CleanupError(f"Path still exists after deletion {path}.")
+
+
+def execute_series(plan, handle):
+    snapshot = plan["snapshot"]
+    record, jobs = snapshot["record"], snapshot["jobs"]
+    queue = [{k: v for k, v in j.items() if k not in ("sourceTree", "organized", "subtitles")}
+             for j in jobs]
+    for index, job in enumerate(jobs):
+        number = job["id"]
+        pending = dict(snapshot, jobs=jobs[index:])
+        # Journal sync or the previous job may have taken a long time.
+        if series_snapshot(record, manifests=False) != pending:
+            raise CleanupError("Remaining series files or jobs changed.")
+        append_event(handle, intent="stop", job=number)
+        if index == 0:
+            check_expiry(plan)
+        stop_torrent(job["hash"])
+        pending["jobs"] = [dict(job, status=0), *jobs[index + 1:]]
+        if series_snapshot(record, manifests=False) != pending:
+            raise CleanupError("Stop not verified or series changed before unlink.")
+        append_event(handle, stopped=number)
+        for entry in job_targets(job):
+            append_event(handle, intent="unlink", job=number, path=entry["path"])
+            unlink_planned(entry, entry in job["organized"])
+            append_event(handle, unlinked=entry["path"])
+        append_event(handle, intent="remove", job=number)
+        if series_queue(record) != [dict(queue[index], status=0), *queue[index + 1:]]:
+            raise CleanupError("Transmission identity or state changed before removal.")
+        remove_torrent(job["hash"])
+        verify_absent([job])
+        append_event(handle, removed=number)
+
+    append_event(handle, intent="rescan", series=record["id"])
+    task = manager_api("tv", "/command", "POST", {"name": "RescanSeries", "seriesId": record["id"]})
+    append_event(handle, rescanId=task["id"])
+    wait_for_manager_command("tv", task["id"])
+    if series_record(record["title"], record["year"], live=True) != record:
+        raise CleanupError("Sonarr series changed during rescan.")
+    remaining = manager_api("tv", "/episodefile", query={"seriesId": record["id"]})
+    if remaining != []:
+        raise CleanupError("Sonarr still lists episode files after rescan.")
+    verify_absent(jobs)
+    append_event(handle, verified=True)
+
+
+def consume_series_plan(plan, path):
+    # O_EXCL is the one-use marker, even if a stale plan file is restored.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    handle = os.fdopen(fd, "w", encoding="utf-8")
+    try:
+        append_event(handle, version=1, status="prepared", snapshot=plan["snapshot"])
+        sync_directory(path.parent)
+        if load_plan(plan["token"]) != plan:
+            raise CleanupError("The pending series plan changed.")
+        PLAN_FILE.unlink()
+        sync_directory(PLAN_FILE.parent)
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
+def apply_series(plan):
+    snapshot = plan["snapshot"]
+    record = snapshot["record"]
+    path = journal_path(plan["token"])
+    handle = None
+    started = set()
+    try:
+        if digest(snapshot) != plan["digest"] or series_snapshot(record) != snapshot:
+            raise CleanupError("Series changed since the preview.")
+        try:
+            ensure_manager("tv", started)
+            current = series_record(record["title"], record["year"], live=True)
+            if current != record or series_snapshot(current) != snapshot:
+                raise CleanupError("Series changed during manager startup.")
+            handle = consume_series_plan(plan, path)
+            execute_series(plan, handle)
+        finally:
+            if started:
+                prior = sys.exc_info()[1]
+                try:
+                    command(["media-library", "stop", "sonarr"])
+                except Exception as error:
+                    if prior:
+                        raise CleanupError(f"{prior}. Sonarr shutdown also failed: {error}") from error
+                    raise
+        append_event(handle, status="completed")
+    except Exception as error:
+        if handle:
+            try:
+                append_event(handle, status="failed", error=str(error))
+            except OSError:
+                pass  # Last durable intent is authoritative if the disk failed.
+        if path.exists():
+            raise CleanupError(f"Series stopped. Never replay. Inspect {path} and run "
+                               f"media-cleanup series-status {path.stem}. Cause: {error}") from error
+        raise CleanupError(f"Series preflight failed before any deletion: {error}") from error
+    finally:
+        if handle:
+            handle.close()
+    result = f"Verified permanent deletion of series jobs {[j['id'] for j in snapshot['jobs']]}."
+    print(f"{result} Journal {path}")
+    try:
+        emit_event(result)
+    except OSError as error:
+        raise CleanupError(f"{result} Notification failed: {error}") from error
+
+
+def check_expiry(plan):
+    if not 0 <= time.time() - int(plan.get("createdAt", 0)) < PLAN_LIFETIME:
+        raise CleanupError("The cleanup plan expired. Inspect and create a new plan.")
+
+
 def load_plan(token):
     try:
         plan = json.loads(PLAN_FILE.read_text(encoding="utf-8"))
@@ -736,13 +1133,17 @@ def load_plan(token):
         raise CleanupError("No valid cleanup plan exists. Create a new plan first.") from error
     if not secrets.compare_digest(str(plan.get("token", "")), token):
         raise CleanupError("The confirmation token does not match the current plan.")
-    if time.time() - int(plan.get("createdAt", 0)) > PLAN_LIFETIME:
-        raise CleanupError("The cleanup plan expired. Inspect and create a new plan.")
+    check_expiry(plan)
     return plan
 
 
 def apply_plan(token):
     plan = load_plan(token)
+    if plan.get("action") == "series-delete":
+        if journal_path(token).exists():
+            raise CleanupError("Approval already consumed. Inspect the series journal.")
+        apply_series(plan)
+        return
     if plan.get("action") == "destroy-trash":
         apply_destroy(plan)
         PLAN_FILE.unlink(missing_ok=True)
@@ -834,7 +1235,7 @@ def create_destroy_plan(name):
     bundle = find_bundle(name)
     snapshot = trash_snapshot(bundle)
     token = secrets.token_hex(4)
-    save_private_json(PLAN_FILE, {
+    save_plan({
         "action": "destroy-trash",
         "createdAt": int(time.time()),
         "digest": digest(snapshot),
@@ -867,8 +1268,11 @@ def self_test():
     print("Media cleanup unit tests passed.")
 
 
-def cancel_plan():
+def cancel_plan(token=None):
     if PLAN_FILE.exists():
+        plan = json.loads(PLAN_FILE.read_text())
+        if (token or plan["action"] == "series-delete") and token != plan["token"]:
+            raise CleanupError("Use the exact pending token to cancel this series plan.")
         PLAN_FILE.unlink()
         print("Cancelled the pending media cleanup plan.")
     else:
@@ -888,12 +1292,17 @@ def parse_args():
         default="delete",
         help="cleanup mode (default: delete permanently)",
     )
+    series = subparsers.add_parser("plan-series", help="preview permanent deletion for an exact Sonarr series")
+    series.add_argument("title")
+    series.add_argument("year", type=int)
+    status = subparsers.add_parser("series-status", help="inspect a series deletion journal (default latest)")
+    status.add_argument("reference", nargs="?")
     path_delete = subparsers.add_parser("plan-path", help="plan permanent deletion of exact managed-media paths without a Transmission job")
     path_delete.add_argument("path", nargs="+", help="absolute path below a managed library, manual, or incomplete root")
-    apply = subparsers.add_parser("apply", help="apply the current confirmed plan")
+    apply = subparsers.add_parser("apply", allow_abbrev=False, help="apply the current confirmed plan")
     apply.add_argument("token")
     apply.add_argument("--confirm", action="store_true", required=True)
-    subparsers.add_parser("cancel", help="cancel the current pending plan")
+    subparsers.add_parser("cancel", help="cancel the current pending plan").add_argument("token", nargs="?")
     subparsers.add_parser("trash", help="list recoverable quarantine bundles")
     destroy = subparsers.add_parser("plan-destroy", help="plan permanent quarantine deletion")
     destroy.add_argument("bundle")
@@ -910,12 +1319,16 @@ def main():
         show_leftovers()
     elif args.command == "plan":
         create_plan(args.reference, args.mode)
+    elif args.command == "plan-series":
+        create_series_plan(args.title, args.year)
+    elif args.command == "series-status":
+        series_status(args.reference)
     elif args.command == "plan-path":
         create_path_delete_plan(args.path)
     elif args.command == "apply":
         apply_plan(args.token)
     elif args.command == "cancel":
-        cancel_plan()
+        cancel_plan(args.token)
     elif args.command == "trash":
         show_trash()
     elif args.command == "plan-destroy":
@@ -927,6 +1340,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except CleanupError as error:
+    except (CleanupError, OSError, ValueError) as error:
         print(f"media-cleanup: {error}", file=sys.stderr)
         raise SystemExit(2)

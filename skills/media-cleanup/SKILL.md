@@ -29,7 +29,39 @@ Use `delete` by default when the user asks to delete or clean up media. Keep
 the plan-and-token confirmation mandatory. Archive and delete are blocked for
 incomplete downloads.
 
-## Two-phase workflow
+## Whole-series permanent deletion
+
+Use this flow first when the user requests permanent deletion of one complete
+series. Inspect `sudo media-cleanup list` and the organized library. Identify
+one exact Sonarr title and premiere year. Check for standalone episode jobs,
+similarly named shows and revivals. Never select by substring.
+
+1. Run `sudo media-cleanup plan-series "Exact title" YEAR` once. The read-only
+   preview checks the Sonarr catalog, season and episode job names, completed
+   Transmission manifests, exact payloads and hard links to the series folder.
+   It requires published video-only jobs and complete coverage of that folder's
+   videos. Stop on ambiguous or missing jobs, conflicting plans or rejected
+   links. Do not silently switch to separate season plans.
+2. Compare the preview to the requested scope. Show every ID, full hash, name,
+   source tree, organized file and matching SRT sidecar. For a long list include
+   the full private manifest and a summary. Explain that jobs stop and are
+   removed, listed files are permanently deleted, and Sonarr is rescanned.
+   Other files, library directories and the series record stay. There is no
+   quarantine or undo. The operation is not atomic and can stop partway.
+3. Ask **once** for explicit approval of that exact batch. Keep the token
+   internal. The request itself never authorizes execution. On approval use
+   `sudo media-cleanup apply TOKEN --confirm` once. On refusal use
+   `sudo media-cleanup cancel TOKEN`. A new preview after a change or the
+   30-minute expiry always requires fresh approval.
+4. Check `sudo media-cleanup series-status BATCH` with the preview's batch
+   identifier, then verify the queue, paths, Sonarr and unrelated media.
+   If interrupted, check for an active process before doing anything else.
+   The private journal in `/var/lib/media-queue` records each attempted action.
+   An intent without verification may already have happened. Report removed,
+   uncertain and unattempted jobs. Never replay or automatically resume.
+   Follow the recovery steps in `media-operations/references/multi-job-cleanup.md`.
+
+## Single-job two-phase workflow
 
 1. Inspect the live queue:
 
@@ -41,7 +73,8 @@ incomplete downloads.
    ratio, and published-file count. Ask the user to choose an ID; use the
    permanent-delete default unless they explicitly choose another mode.
 
-2. Plan and confirm one job at a time. A new plan replaces the pending token.
+2. For individual jobs, plan and confirm one at a time. Single-job plans
+   replace other single-job tokens. An active series plan blocks replacement.
    Create a read-only plan for the chosen ID. Omit `--mode` for the default
    permanent deletion:
 
