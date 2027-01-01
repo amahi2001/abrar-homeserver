@@ -1014,6 +1014,20 @@ def verify_absent(jobs):
             raise CleanupError(f"Path still exists after deletion {path}.")
 
 
+def wait_series_queue(record, before, expected):
+    # Transmission can acknowledge a request before the queue reflects it.
+    # Poll only the exact old state. Never reissue the command or accept drift.
+    for attempt in range(21):
+        current = series_queue(record)
+        if current == expected:
+            return
+        if current != before:
+            raise CleanupError("Unexpected Transmission change during series cleanup.")
+        if attempt < 20:
+            time.sleep(0.5)
+    raise CleanupError(f"Transmission state change timed out for job {before[0]['id']}.")
+
+
 def execute_series(plan, handle):
     snapshot = plan["snapshot"]
     record, jobs = snapshot["record"], snapshot["jobs"]
@@ -1028,7 +1042,10 @@ def execute_series(plan, handle):
         append_event(handle, intent="stop", job=number)
         if index == 0:
             check_expiry(plan)
-        stop_torrent(job["hash"])
+        stopped = [dict(queue[index], status=0), *queue[index + 1:]]
+        if job["status"] != 0:
+            stop_torrent(job["hash"])
+            wait_series_queue(record, queue[index:], stopped)
         pending["jobs"] = [dict(job, status=0), *jobs[index + 1:]]
         if series_snapshot(record, manifests=False) != pending:
             raise CleanupError("Stop not verified or series changed before unlink.")
@@ -1038,9 +1055,10 @@ def execute_series(plan, handle):
             unlink_planned(entry, entry in job["organized"])
             append_event(handle, unlinked=entry["path"])
         append_event(handle, intent="remove", job=number)
-        if series_queue(record) != [dict(queue[index], status=0), *queue[index + 1:]]:
+        if series_queue(record) != stopped:
             raise CleanupError("Transmission identity or state changed before removal.")
         remove_torrent(job["hash"])
+        wait_series_queue(record, stopped, queue[index + 1:])
         verify_absent([job])
         append_event(handle, removed=number)
 

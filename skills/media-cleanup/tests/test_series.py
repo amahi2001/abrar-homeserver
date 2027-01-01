@@ -392,7 +392,7 @@ class SeriesTests(unittest.TestCase):
 
     def test_remove_does_not_stick(self):
         self.plan()
-        with patch.object(c, "remove_torrent"):
+        with patch.object(c, "remove_torrent"), patch.object(c.time, "sleep"):
             with self.assertRaises(c.CleanupError):
                 c.apply_plan(self.token)
         self.assertTrue(self.second.exists())
@@ -492,3 +492,43 @@ class SeriesTests(unittest.TestCase):
         c.apply_plan(self.token)
         self.assertTrue(unrelated.exists())
         self.assertFalse(extra.exists() or published.exists() or caption.exists())
+
+    def test_async_stop_and_removal_only_poll_readback(self):
+        self.plan()
+        pending = []
+        def delay(args):
+            if args[-1] in ("--stop", "--remove"):
+                pending.append(args)
+                return ""
+            return self.rpc(args)
+        self.command.side_effect = delay
+        with patch.object(c.time, "sleep", side_effect=lambda _: self.rpc(pending.pop())) as sleep:
+            c.apply_plan(self.token)
+        self.assertEqual(sleep.call_count, 4)
+        self.assertEqual(self.actions, [(5, "--stop"), (5, "--remove"), (9, "--stop"), (9, "--remove")])
+        self.assertFalse(pending)
+
+    def test_stop_timeout_never_unlinks_or_retries(self):
+        self.plan()
+        with patch.object(c, "stop_torrent") as stop, patch.object(c.time, "sleep") as sleep:
+            with self.assertRaisesRegex(c.CleanupError, "timed out"):
+                c.apply_plan(self.token)
+            stop.assert_called_once_with(self.jobs[0]["hash_string"])
+            self.assertLessEqual(sleep.call_count, 20)
+        self.assertTrue(self.first.exists() and self.second.exists())
+        self.assertFalse(c.PLAN_FILE.exists())
+
+    def test_identity_changed_while_stopping_is_not_retried(self):
+        self.plan()
+        self.after_stop = lambda: self.jobs[0].update(hash_string="f"*40, status=6)
+        with patch.object(c.time, "sleep") as sleep:
+            with self.assertRaises(c.CleanupError):
+                c.apply_plan(self.token)
+            sleep.assert_not_called()
+        self.assertTrue(self.first.exists() and self.second.exists())
+
+    def test_already_stopped_needs_no_second_stop_command(self):
+        self.jobs[0]["status"] = 0
+        self.plan()
+        c.apply_plan(self.token)
+        self.assertEqual(self.actions, [(5, "--remove"), (9, "--stop"), (9, "--remove")])
